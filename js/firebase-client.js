@@ -311,7 +311,9 @@ export async function shareSubjectToCloud(subject) {
     await setDoc(doc(db, 'shares', shareSlug), payload);
 
     const origin = window.location.origin;
-    const path = window.location.pathname.replace(/\/$/, '');
+    const path = window.location.pathname
+      .replace(/\/index\.html?$/i, '')
+      .replace(/\/$/, '');
     const shareUrl = `${origin}${path}/?share=${shareSlug}`;
 
     return {
