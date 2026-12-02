@@ -2852,6 +2852,38 @@ dialog.m3-app-dialog[open]:where(:not([data-closing]))::backdrop {
   word-break: break-word;
 }
 
+.m3-dialog-date-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+
+@media (max-width: 480px) {
+  .m3-dialog-date-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.m3-dialog-date-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.m3-dialog-date-label {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.m3-dialog-error {
+  margin: 0.65rem 0 0;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: #dc2626;
+}
+
 .m3-app-dialog-footer {
   padding: 0.95rem 1.5rem;
   background: var(--surface-container-low);

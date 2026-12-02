@@ -198,20 +198,27 @@ export function onAuthChange(callback) {
 /**
  * Saves Gorit subjects & progress to Cloud Firestore for PRO users
  */
-export async function saveGoritToCloud(subjects, updatedAt = null) {
+export async function saveGoritToCloud(subjects, updatedAt = null, semesterDates = null) {
   const user = auth.currentUser;
   if (!user) return { success: false, reason: 'not_authenticated' };
   if (!isUserPro(user)) return { success: false, reason: 'not_pro' };
 
   try {
     const now = updatedAt || new Date().toISOString();
+    const goritPayload = {
+      subjects: subjects || [],
+      updatedAt: now,
+      clientVersion: '1.5.0'
+    };
+    if (semesterDates && typeof semesterDates === 'object') {
+      goritPayload.semesterDates = {
+        startDate: typeof semesterDates.startDate === 'string' ? semesterDates.startDate : '',
+        endDate: typeof semesterDates.endDate === 'string' ? semesterDates.endDate : ''
+      };
+    }
     // Uses merge: true to avoid overwriting Flashcards deckSlots or other user data
     await setDoc(doc(db, 'users', user.uid), {
-      gorit: {
-        subjects: subjects || [],
-        updatedAt: now,
-        clientVersion: '1.5.0'
-      }
+      gorit: goritPayload
     }, { merge: true });
 
     return { success: true, timestamp: now };

@@ -110,13 +110,16 @@
           </div>
         </div>
 
-        <div class="stat-box" id="stat-box-progress">
-          <span class="stat-label" data-i18n="stat_overall_progress">Overall Progress</span>
-          <span class="stat-val" id="stat-total-progress">0%</span>
+        <div class="stat-box is-interactive" id="stat-box-progress" role="button" tabindex="0" onclick="openSemesterDatesDialog()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openSemesterDatesDialog();}" data-i18n-title="stat_semester_dates_hint" title="Clique para editar as datas do semestre">
+          <div class="stat-top-row">
+            <span class="stat-label" data-i18n="stat_overall_progress">Overall Progress</span>
+            <span class="material-symbols-rounded stat-link-icon">edit_calendar</span>
+          </div>
+          <span class="stat-val" id="stat-total-progress">--%</span>
           <div class="stat-mini-track">
             <div class="stat-mini-fill" id="stat-total-progress-bar" style="width: 0%"></div>
           </div>
-          <span class="stat-hint" data-i18n="stat_semester_completion">Semester completion</span>
+          <span class="stat-hint" id="stat-progress-hint" data-i18n="stat_semester_completion">Semester completion</span>
         </div>
       </div>
     </header>

@@ -6,7 +6,7 @@
  */
 
 import { t, getLanguage, setLanguage, applyDOMTranslations } from './i18n.js';
-import { appAlert, appConfirm } from './dialogs.js';
+import { appAlert, appConfirm, appSemesterDatesDialog } from './dialogs.js';
 import {
   signInWithGoogle,
   signOutUser,
@@ -54,10 +54,13 @@ const STORAGE_KEY = 'gorit_data_v1';
 const LEGACY_STORAGE_KEY = 'studyflow_data_v1';
 const LOCAL_UPDATED_AT_KEY = 'gorit_local_updated_at';
 const CHRONO_HINT_DISMISSED_KEY = 'gorit_chrono_hint_dismissed';
+const SEMESTER_DATES_KEY = 'gorit_semester_dates_v1';
 
 // --- Application State ---
 const state = {
   subjects: [],
+  semesterStartDate: '',
+  semesterEndDate: '',
   activeTab: 'studies', // 'studies' | 'semester'
   expandedSubjectIds: new Set(),
   expandedContentIds: new Set(),
@@ -89,7 +92,12 @@ function isGeneralSubject(subject) {
   return Boolean(subject && (subject.isPinned || subject.id === GENERAL_TASKS_ID || subject.isGeneralTasks));
 }
 
-function hasMeaningfulUserData(subjects) {
+function hasMeaningfulSemesterDates(semesterDates) {
+  return Boolean(semesterDates && semesterDates.startDate && semesterDates.endDate);
+}
+
+function hasMeaningfulUserData(subjects, semesterDates = null) {
+  if (hasMeaningfulSemesterDates(semesterDates)) return true;
   if (!Array.isArray(subjects) || subjects.length === 0) return false;
   return subjects.some(sub => {
     if (!isGeneralSubject(sub)) return true;
@@ -469,6 +477,87 @@ function getOverallStats() {
   return { totalSubjects, totalContents, totalTodos: totalItems, completedTodos: completedItems, percent, nextExam };
 }
 
+function loadSemesterDates() {
+  try {
+    const raw = localStorage.getItem(SEMESTER_DATES_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      state.semesterStartDate = typeof parsed.startDate === 'string' ? parsed.startDate : '';
+      state.semesterEndDate = typeof parsed.endDate === 'string' ? parsed.endDate : '';
+    }
+  } catch {
+    // ignore invalid stored semester dates
+  }
+}
+
+function getSemesterDatesObject() {
+  return {
+    startDate: state.semesterStartDate || '',
+    endDate: state.semesterEndDate || ''
+  };
+}
+
+function getPersistedPayload() {
+  return {
+    subjects: state.subjects,
+    semesterDates: getSemesterDatesObject()
+  };
+}
+
+function applySyncedSemesterDates(semesterDates) {
+  if (!semesterDates || typeof semesterDates !== 'object') return false;
+  const start = typeof semesterDates.startDate === 'string' ? semesterDates.startDate : '';
+  const end = typeof semesterDates.endDate === 'string' ? semesterDates.endDate : '';
+  if (!start && !end) return false;
+  saveSemesterDates(start, end);
+  return true;
+}
+
+function saveSemesterDates(startDate, endDate) {
+  state.semesterStartDate = startDate || '';
+  state.semesterEndDate = endDate || '';
+  try {
+    localStorage.setItem(SEMESTER_DATES_KEY, JSON.stringify({
+      startDate: state.semesterStartDate,
+      endDate: state.semesterEndDate
+    }));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function getSemesterElapsedStats(startDateStr, endDateStr) {
+  const start = parseLocalDate(startDateStr);
+  const end = parseLocalDate(endDateStr);
+  if (!start || !end || end.getTime() <= start.getTime()) {
+    return { configured: false, percent: 0, elapsedDays: 0, totalDays: 0 };
+  }
+
+  const msPerDay = 1000 * 60 * 60 * 24;
+  const totalDays = Math.round((end.getTime() - start.getTime()) / msPerDay);
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+
+  const rawElapsedDays = Math.round((today.getTime() - start.getTime()) / msPerDay);
+  const elapsedDays = Math.min(totalDays, Math.max(0, rawElapsedDays));
+  const percent = Math.min(100, Math.max(0, Math.round((elapsedDays / totalDays) * 100)));
+
+  return { configured: true, percent, elapsedDays, totalDays };
+}
+
+async function openSemesterDatesDialog() {
+  const result = await appSemesterDatesDialog({
+    startDate: state.semesterStartDate,
+    endDate: state.semesterEndDate
+  });
+  if (!result) return;
+  saveSemesterDates(result.startDate, result.endDate);
+  saveToStorage(true);
+  renderStats();
+  showToast(t('semester_dates_saved'), 'success');
+}
+
 // --- Continuous Autosave, Local Persistence & Timestamped Cloud Sync ---
 let isSyncingToServer = false;
 let hasPendingServerSync = false;
@@ -506,7 +595,7 @@ async function syncToServer(skipCloud = false) {
 
   try {
     if (isLocalServerHost()) {
-      const payload = JSON.stringify(state.subjects);
+      const payload = JSON.stringify(getPersistedPayload());
       const res = await fetch('/api/data', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -519,7 +608,7 @@ async function syncToServer(skipCloud = false) {
     }
 
     if (!skipCloud && state.currentUser && state.isPro) {
-      saveGoritToCloud(state.subjects, syncTimestamp).then(cloudRes => {
+      saveGoritToCloud(state.subjects, syncTimestamp, getSemesterDatesObject()).then(cloudRes => {
         if (cloudRes && cloudRes.success) {
           state.lastCloudSync = cloudRes.timestamp;
         }
@@ -531,7 +620,7 @@ async function syncToServer(skipCloud = false) {
     console.warn('Autosave to server fallback to local browser storage:', err.message);
 
     if (!skipCloud && state.currentUser && state.isPro) {
-      saveGoritToCloud(state.subjects, syncTimestamp).then(cloudRes => {
+      saveGoritToCloud(state.subjects, syncTimestamp, getSemesterDatesObject()).then(cloudRes => {
         if (cloudRes && cloudRes.success) {
           state.lastCloudSync = cloudRes.timestamp;
         }
@@ -579,7 +668,7 @@ window.addEventListener('beforeunload', () => {
   }
   if (!isLocalServerHost()) return;
   try {
-    const payload = JSON.stringify(state.subjects);
+    const payload = JSON.stringify(getPersistedPayload());
     if (navigator.sendBeacon) {
       const blob = new Blob([payload], { type: 'application/json' });
       navigator.sendBeacon('/api/data', blob);
@@ -627,16 +716,20 @@ async function loadFromStorage() {
     if (res.ok) {
       const serverData = await res.json();
       const subjects = Array.isArray(serverData) ? serverData : (serverData.subjects || []);
+      const serverDates = !Array.isArray(serverData) ? serverData.semesterDates : null;
+      const appliedDates = applySyncedSemesterDates(serverDates);
 
-      if (subjects && subjects.length > 0) {
-        state.subjects = subjects;
-        ensureGeneralTasksSubject();
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state.subjects));
-        if (!state.localUpdatedAt && hasMeaningfulUserData(state.subjects)) {
+      if ((subjects && subjects.length > 0) || appliedDates) {
+        if (subjects && subjects.length > 0) {
+          state.subjects = subjects;
+          ensureGeneralTasksSubject();
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(state.subjects));
+        }
+        if (!state.localUpdatedAt && hasMeaningfulUserData(state.subjects, getSemesterDatesObject())) {
           stampLocalUpdatedAt();
         }
         renderApp();
-      } else if (hasMeaningfulUserData(state.subjects)) {
+      } else if (hasMeaningfulUserData(state.subjects, getSemesterDatesObject())) {
         // Never wipe meaningful browser data if server data.json is empty
         syncToServer(true);
       }
@@ -729,8 +822,10 @@ function renderStats() {
 
   const subjectsEl = document.getElementById('stat-total-subjects');
   const contentsEl = document.getElementById('stat-total-contents');
+  const progressBoxEl = document.getElementById('stat-box-progress');
   const progressEl = document.getElementById('stat-total-progress');
   const progressBarEl = document.getElementById('stat-total-progress-bar');
+  const progressHintEl = document.getElementById('stat-progress-hint');
   const nextExamBox = document.getElementById('stat-box-next-exam');
   const nextExamEl = document.getElementById('stat-next-exam');
   const nextExamArrow = document.getElementById('stat-next-exam-arrow');
@@ -743,16 +838,32 @@ function renderStats() {
       : t('stat_contents_count', { count: stats.totalContents });
   }
 
+  const sem = getSemesterElapsedStats(state.semesterStartDate, state.semesterEndDate);
+
   if (progressEl) {
-    const todoRatio = stats.totalTodos > 0
-      ? `(${t('tasks_ratio', { completed: stats.completedTodos, total: stats.totalTodos })})`
-      : '(0)';
-    progressEl.innerHTML = `${stats.percent}% <span class="stat-ratio-sub">${todoRatio}</span>`;
+    if (sem.configured) {
+      const daysRatio = `(${t('stat_semester_days_ratio', { elapsed: sem.elapsedDays, total: sem.totalDays })})`;
+      progressEl.innerHTML = `${sem.percent}% <span class="stat-ratio-sub">${daysRatio}</span>`;
+    } else {
+      progressEl.textContent = '--%';
+    }
   }
 
   if (progressBarEl) {
-    progressBarEl.style.width = `${stats.percent}%`;
-    progressBarEl.classList.toggle('is-complete', stats.percent === 100 && stats.totalTodos > 0);
+    progressBarEl.style.width = `${sem.configured ? sem.percent : 0}%`;
+    progressBarEl.classList.toggle('is-complete', sem.configured && sem.percent === 100);
+  }
+
+  if (progressHintEl) {
+    const hintKey = sem.configured ? 'stat_semester_completion' : 'stat_semester_dates_cta';
+    progressHintEl.setAttribute('data-i18n', hintKey);
+    progressHintEl.textContent = t(hintKey);
+  }
+
+  if (progressBoxEl) {
+    progressBoxEl.title = sem.configured
+      ? `${formatShortDate(state.semesterStartDate)} – ${formatShortDate(state.semesterEndDate)} · ${t('stat_semester_dates_hint')}`
+      : t('stat_semester_dates_cta');
   }
 
   if (nextExamEl) {
@@ -2664,7 +2775,7 @@ function clearSearch() {
 
 // --- Backup Export & Restore (Lives inside Account Modal) ---
 function exportData() {
-  const jsonStr = JSON.stringify(state.subjects, null, 2);
+  const jsonStr = JSON.stringify(getPersistedPayload(), null, 2);
   const blob = new Blob([jsonStr], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -2692,8 +2803,14 @@ function importData(event) {
   reader.onload = async (e) => {
     try {
       const data = JSON.parse(e.target.result);
-      if (Array.isArray(data)) {
-        state.subjects = data;
+      const subjects = Array.isArray(data)
+        ? data
+        : (data && typeof data === 'object' && Array.isArray(data.subjects) ? data.subjects : null);
+      if (subjects) {
+        state.subjects = subjects;
+        if (!Array.isArray(data) && data.semesterDates) {
+          applySyncedSemesterDates(data.semesterDates);
+        }
         ensureGeneralTasksSubject();
         state.expandedSubjectIds.clear();
         state.expandedContentIds.clear();
@@ -3094,9 +3211,9 @@ async function onUserAuthenticated(user) {
   try {
     const cloudGorit = await loadGoritFromCloud();
     const cloudHasData = Boolean(
-      cloudGorit && Array.isArray(cloudGorit.subjects) && hasMeaningfulUserData(cloudGorit.subjects)
+      cloudGorit && Array.isArray(cloudGorit.subjects) && hasMeaningfulUserData(cloudGorit.subjects, cloudGorit.semesterDates)
     );
-    const localHasData = hasMeaningfulUserData(state.subjects);
+    const localHasData = hasMeaningfulUserData(state.subjects, getSemesterDatesObject());
 
     const cloudTime = cloudGorit?.updatedAt ? (Date.parse(cloudGorit.updatedAt) || 0) : 0;
     const localTime = state.localUpdatedAt ? (Date.parse(state.localUpdatedAt) || 0) : 0;
@@ -3104,13 +3221,14 @@ async function onUserAuthenticated(user) {
     if (!cloudHasData && localHasData) {
       // New user or empty cloud: upload local data immediately so user never loses existing studies!
       const uploadTs = state.localUpdatedAt || stampLocalUpdatedAt();
-      const res = await saveGoritToCloud(state.subjects, uploadTs);
+      const res = await saveGoritToCloud(state.subjects, uploadTs, getSemesterDatesObject());
       if (res && res.success) {
         state.lastCloudSync = res.timestamp;
       }
     } else if (cloudHasData && !localHasData) {
       // Fresh device: pull cloud data locally
       state.subjects = cloudGorit.subjects;
+      applySyncedSemesterDates(cloudGorit.semesterDates);
       ensureGeneralTasksSubject();
       const syncedTs = cloudGorit.updatedAt || new Date().toISOString();
       stampLocalUpdatedAt(syncedTs);
@@ -3121,12 +3239,13 @@ async function onUserAuthenticated(user) {
     } else if (cloudHasData && localHasData) {
       // Both exist: newer timestamp ALWAYS overwrites the older one!
       if (localTime > cloudTime) {
-        const res = await saveGoritToCloud(state.subjects, state.localUpdatedAt);
+        const res = await saveGoritToCloud(state.subjects, state.localUpdatedAt, getSemesterDatesObject());
         if (res && res.success) {
           state.lastCloudSync = res.timestamp;
         }
       } else {
         state.subjects = cloudGorit.subjects;
+        applySyncedSemesterDates(cloudGorit.semesterDates);
         ensureGeneralTasksSubject();
         const syncedTs = cloudGorit.updatedAt || new Date().toISOString();
         stampLocalUpdatedAt(syncedTs);
@@ -3159,6 +3278,7 @@ async function onUserAuthenticated(user) {
 
     if (remoteTime > currentLocalTime && cloudData.updatedAt !== state.lastCloudSync) {
       state.subjects = cloudData.subjects;
+      applySyncedSemesterDates(cloudData.semesterDates);
       ensureGeneralTasksSubject();
       stampLocalUpdatedAt(cloudData.updatedAt);
       state.lastCloudSync = cloudData.updatedAt;
@@ -3398,6 +3518,7 @@ function initAuthSync() {
 // --- Expose Global Handlers for HTML Event Attributes ---
 window.switchTab = switchTab;
 window.jumpToNextExam = jumpToNextExam;
+window.openSemesterDatesDialog = openSemesterDatesDialog;
 window.exportData = exportData;
 window.triggerRestoreBackup = triggerRestoreBackup;
 window.importData = importData;
@@ -3475,6 +3596,7 @@ if ('serviceWorker' in navigator) {
 
 // --- Initialization ---
 document.addEventListener('DOMContentLoaded', () => {
+  loadSemesterDates();
   updateLanguageUI();
   renderColorSwatches();
   renderIconPalette();
