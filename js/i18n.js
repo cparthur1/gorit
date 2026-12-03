@@ -561,7 +561,7 @@ export function t(key, params = {}) {
 
   if (params && typeof params === 'object') {
     Object.keys(params).forEach(param => {
-      text = text.replace(new RegExp(`\\{${param}\\}`, 'g'), params[param]);
+      text = text.split(`{${param}}`).join(String(params[param] ?? ''));
     });
   }
 

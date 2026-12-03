@@ -11,14 +11,47 @@ import argparse
 import json
 import urllib.parse
 import socket
-import html
-import email
-import email.policy
 from datetime import datetime
 
 DEFAULT_PORT = 8080
+MAX_BODY_BYTES = 5 * 1024 * 1024  # 5 MiB cap for local JSON persistence requests
+LOOPBACK_ORIGIN_RE = re.compile(r'^https?://(localhost|127\.0\.0\.1)(:\d+)?$', re.IGNORECASE)
+SAFE_BACKUP_NAME_RE = re.compile(r'^[a-zA-Z0-9_.-]+\.json$')
+FORBIDDEN_TOP_NAMES = {
+    'data.json',
+    'data.json.bak',
+    'data.json.tmp',
+    'backups',
+    'server.py',
+    '__pycache__',
+    'content',
+    'dev_guidelines',
+}
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_LOCK = threading.Lock()
+
+
+def is_forbidden_static_path(url_path):
+    """Blocks git metadata, raw persistence/backup files, and server internals from static HTTP serving."""
+    decoded = urllib.parse.unquote(url_path or '')
+    parts = [p for p in decoded.replace('\\', '/').split('/') if p and p != '.']
+    if not parts:
+        return False
+    if any(part.startswith('.') or part == '..' for part in parts):
+        return True
+    if parts[0].lower() in FORBIDDEN_TOP_NAMES:
+        return True
+    return False
+
+
+def validate_persisted_payload(data):
+    """Validates that persisted payload is either a list of subjects or a dict containing a subjects list."""
+    if isinstance(data, list):
+        return len(data) <= 500 and all(isinstance(item, dict) for item in data)
+    if isinstance(data, dict):
+        subjects = data.get("subjects")
+        return isinstance(subjects, list) and len(subjects) <= 500 and all(isinstance(item, dict) for item in subjects)
+    return False
 
 def get_lan_ips():
     """
@@ -152,16 +185,70 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=Handler.directory, **kwargs)
 
+    def _apply_cors_headers(self):
+        origin = self.headers.get('Origin', '')
+        if origin and LOOPBACK_ORIGIN_RE.match(origin):
+            self.send_header('Access-Control-Allow-Origin', origin)
+            self.send_header('Vary', 'Origin')
+
+    def _is_external_tunnel_request(self):
+        return bool(self.headers.get('CF-Connecting-IP') or self.headers.get('Cf-Ray'))
+
+    def _require_local_api_access(self):
+        if self._is_external_tunnel_request():
+            self.send_json_response(403, {"error": "Local persistence API is disabled over public tunnel"})
+            return False
+        origin = self.headers.get('Origin', '')
+        if origin and not LOOPBACK_ORIGIN_RE.match(origin):
+            # Allow same-host LAN origin only when server explicitly runs in LAN mode
+            host_header = self.headers.get('Host', '')
+            expected_http = f"http://{host_header}"
+            if getattr(self.server, "mode", "local") != "lan" or origin != expected_http:
+                self.send_json_response(403, {"error": "Cross-origin API request denied"})
+                return False
+        return True
+
+    def _read_json_body(self, allow_empty=False):
+        raw_len = self.headers.get('Content-Length')
+        try:
+            length = int(raw_len) if raw_len is not None else 0
+        except ValueError:
+            self.send_json_response(400, {"error": "Invalid Content-Length header"})
+            return None, False
+
+        if length < 0:
+            self.send_json_response(400, {"error": "Invalid Content-Length header"})
+            return None, False
+        if length > MAX_BODY_BYTES:
+            self.send_json_response(413, {"error": "Request payload too large"})
+            return None, False
+        if length == 0:
+            if allow_empty:
+                return None, True
+            self.send_json_response(400, {"error": "Empty request body"})
+            return None, False
+
+        try:
+            raw_body = self.rfile.read(length).decode('utf-8')
+            return json.loads(raw_body), True
+        except Exception as e:
+            self.send_json_response(400, {"error": f"Invalid JSON payload: {e}"})
+            return None, False
+
+    def list_directory(self, path):
+        self.send_error(403, "Directory listing is disabled")
+        return None
+
     def end_headers(self):
         self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
         self.send_header('Pragma', 'no-cache')
         self.send_header('Expires', '0')
-        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self._apply_cors_headers()
         super().end_headers()
 
     def do_OPTIONS(self):
-        self.send_response(200)
-        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_response(204)
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS')
         self.send_header('Access-Control-Allow-Headers', 'Content-Type')
         self.send_header('Content-Length', '0')
@@ -170,25 +257,37 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == '/api/data':
-            self.handle_get_data()
+            if self._require_local_api_access():
+                self.handle_get_data()
         elif parsed.path == '/api/status':
-            self.handle_get_status()
+            if self._require_local_api_access():
+                self.handle_get_status()
         elif parsed.path == '/api/backups':
-            self.handle_list_backups()
+            if self._require_local_api_access():
+                self.handle_list_backups()
+        elif is_forbidden_static_path(parsed.path):
+            self.send_error(404, "Not Found")
         else:
             super().do_GET()
 
     def do_HEAD(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path in ('/api/data', '/api/status', '/api/backups'):
+            if not self._require_local_api_access():
+                return
             self.send_response(200)
             self.send_header('Content-type', 'application/json')
             self.end_headers()
+        elif is_forbidden_static_path(parsed.path):
+            self.send_error(404, "Not Found")
         else:
             super().do_HEAD()
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path in ('/api/data', '/api/backup', '/api/restore'):
+            if not self._require_local_api_access():
+                return
         if parsed.path == '/api/data':
             self.handle_save_data()
         elif parsed.path == '/api/backup':
@@ -201,7 +300,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def do_PUT(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == '/api/data':
-            self.handle_save_data()
+            if self._require_local_api_access():
+                self.handle_save_data()
         else:
             self.send_error(404, "Not Found")
 
@@ -217,15 +317,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def handle_save_data(self):
-        try:
-            length = int(self.headers.get('Content-Length', 0))
-            if length <= 0:
-                self.send_json_response(400, {"error": "Empty request body"})
-                return
-            raw_body = self.rfile.read(length).decode('utf-8')
-            data = json.loads(raw_body)
-        except Exception as e:
-            self.send_json_response(400, {"error": f"Invalid JSON payload: {e}"})
+        data, ok = self._read_json_body(allow_empty=False)
+        if not ok:
+            return
+        if not validate_persisted_payload(data):
+            self.send_json_response(400, {"error": "Payload must be a subjects list or an object containing subjects"})
             return
 
         success, err = save_persisted_data(data)
@@ -253,23 +349,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             "status": "running",
             "mode": getattr(self.server, "mode", "unknown"),
             "port": getattr(self.server, "server_port", DEFAULT_PORT),
-            "directory": Handler.directory,
-            "storage_file": data_file,
             "exists": exists,
             "size_bytes": size,
-            "subjects_count": count,
-            "lan_ips": get_lan_ips()
+            "subjects_count": count
         })
 
     def handle_create_backup(self):
-        try:
-            length = int(self.headers.get('Content-Length', 0))
-            data = None
-            if length > 0:
-                raw_body = self.rfile.read(length).decode('utf-8')
-                data = json.loads(raw_body)
-        except Exception:
-            data = None
+        data, ok = self._read_json_body(allow_empty=True)
+        if not ok:
+            return
+        if data is not None and not validate_persisted_payload(data):
+            self.send_json_response(400, {"error": "Invalid backup data format"})
+            return
 
         success, filename = create_host_backup(data)
         if success:
@@ -286,39 +377,44 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         backup_dir = get_backup_dir()
         if os.path.exists(backup_dir):
             for fname in sorted(os.listdir(backup_dir), reverse=True):
-                if fname.endswith(".json"):
+                if SAFE_BACKUP_NAME_RE.match(fname):
                     fpath = os.path.join(backup_dir, fname)
-                    backups.append({
-                        "filename": fname,
-                        "size_bytes": os.path.getsize(fpath),
-                        "created_at": datetime.fromtimestamp(os.path.getmtime(fpath)).isoformat()
-                    })
+                    if os.path.isfile(fpath):
+                        backups.append({
+                            "filename": fname,
+                            "size_bytes": os.path.getsize(fpath),
+                            "created_at": datetime.fromtimestamp(os.path.getmtime(fpath)).isoformat()
+                        })
         self.send_json_response(200, {"backups": backups})
 
     def handle_restore_backup(self):
+        payload, ok = self._read_json_body(allow_empty=False)
+        if not ok:
+            return
         try:
-            length = int(self.headers.get('Content-Length', 0))
-            if length <= 0:
-                self.send_json_response(400, {"error": "Empty request body"})
-                return
-            raw_body = self.rfile.read(length).decode('utf-8')
-            payload = json.loads(raw_body)
-
             backup_dir = get_backup_dir()
-            if "filename" in payload:
-                filename = os.path.basename(payload["filename"])
+            if isinstance(payload, dict) and "filename" in payload:
+                raw_name = str(payload["filename"] or "")
+                filename = os.path.basename(raw_name)
+                if filename != raw_name or not SAFE_BACKUP_NAME_RE.match(filename):
+                    self.send_json_response(400, {"error": "Invalid backup filename"})
+                    return
                 target_file = os.path.join(backup_dir, filename)
-                if not os.path.exists(target_file):
+                if not os.path.isfile(target_file):
                     self.send_json_response(404, {"error": "Backup file not found"})
                     return
                 with open(target_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
-            elif "data" in payload:
+            elif isinstance(payload, dict) and "data" in payload:
                 data = payload["data"]
             elif isinstance(payload, list):
                 data = payload
             else:
                 self.send_json_response(400, {"error": "Invalid restore payload"})
+                return
+
+            if not validate_persisted_payload(data):
+                self.send_json_response(400, {"error": "Invalid backup data structure"})
                 return
 
             success, err = save_persisted_data(data)

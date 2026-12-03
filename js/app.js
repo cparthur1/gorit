@@ -8,6 +8,38 @@
 import { t, getLanguage, setLanguage, applyDOMTranslations } from './i18n.js';
 import { appAlert, appConfirm, appSemesterDatesDialog } from './dialogs.js';
 import {
+  GENERAL_TASKS_ID,
+  PRESET_COLORS,
+  PRESET_EMOJIS,
+  generateSafeId,
+  escapeHtml,
+  escapeJsAttr,
+  sanitizeImageUrl,
+  sanitizeColor,
+  sanitizeIcon,
+  sanitizeDateStr,
+  isGeneralSubject,
+  hasMeaningfulSemesterDates,
+  hasMeaningfulUserData,
+  normalizeSubjectsList,
+  normalizeSharedSubjectPayload,
+  getLocalTodayDateStr,
+  parseLocalDate,
+  formatDate,
+  formatShortDate,
+  getExamStatus,
+  getSubjectNextExam,
+  sortSubjectsChronologically,
+  sortContentsChronologically,
+  sortTodosByPriority,
+  isContentCompleted,
+  getContentProgress,
+  getSubjectProgress,
+  isSubjectAllDone,
+  getSemesterElapsedStats
+} from './data-model.js';
+import {
+  auth,
   signInWithGoogle,
   signOutUser,
   onAuthChange,
@@ -24,37 +56,13 @@ import {
 // --- Icon Constants ---
 const PLUS_ICON = `<span class="material-symbols-rounded icon-sm">add</span>`;
 
-// --- Designated Palette & User-Selected Subject Emojis ---
-const PRESET_COLORS = [
-  '#3b82f7', // Gorit Primary Blue (designated)
-  '#2563eb', // Deep Blue
-  '#06b6d4', // Cyan
-  '#10b981', // Emerald
-  '#84cc16', // Lime
-  '#f59e0b', // Amber
-  '#f97316', // Orange
-  '#ef4444', // Red
-  '#ec4899', // Pink
-  '#8b5cf6', // Purple
-  '#64748b'  // Slate
-];
-
-// User-selected Subject Emojis (Explicit user preference for subject icons)
-const PRESET_EMOJIS = [
-  '📚', '🧠', '🩺', '🫀', '🔬', '🧬', '💊', '💉',
-  '🧪', '📝', '💻', '🎨', '⚖️', '🌍', '📐', '📊',
-  '⚡', '🎯', '💡', '🏅', '📌', '🎓', '🦴', '🏥'
-];
-
-// Fixed General Tasks Subject ID
-const GENERAL_TASKS_ID = 'general-tasks';
-
 // Storage Keys
 const STORAGE_KEY = 'gorit_data_v1';
 const LEGACY_STORAGE_KEY = 'studyflow_data_v1';
 const LOCAL_UPDATED_AT_KEY = 'gorit_local_updated_at';
 const LAST_CLOUD_SYNC_KEY = 'gorit_last_cloud_sync';
 const CLOUD_DIRTY_KEY = 'gorit_cloud_dirty';
+const LAST_OWNER_UID_KEY = 'gorit_last_owner_uid';
 const CHRONO_HINT_DISMISSED_KEY = 'gorit_chrono_hint_dismissed';
 const SEMESTER_DATES_KEY = 'gorit_semester_dates_v1';
 
@@ -89,58 +97,8 @@ const viewDirty = {
   semester: true
 };
 
-// --- Helper Predicates & Security Utilities ---
-function isGeneralSubject(subject) {
-  return Boolean(subject && (subject.isPinned || subject.id === GENERAL_TASKS_ID || subject.isGeneralTasks));
-}
-
-function hasMeaningfulSemesterDates(semesterDates) {
-  return Boolean(semesterDates && semesterDates.startDate && semesterDates.endDate);
-}
-
-function hasMeaningfulUserData(subjects, semesterDates = null) {
-  if (hasMeaningfulSemesterDates(semesterDates)) return true;
-  if (!Array.isArray(subjects) || subjects.length === 0) return false;
-  return subjects.some(sub => {
-    if (!isGeneralSubject(sub)) return true;
-    const contents = sub.contents || [];
-    if (contents.length > 1) return true;
-    return contents.some(c => (c.todos && c.todos.length > 0) || Boolean(c.completed));
-  });
-}
-
-function escapeHtml(str) {
-  if (str === null || str === undefined) return '';
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;');
-}
-
-function sanitizeImageUrl(url) {
-  if (!url || typeof url !== 'string') return null;
-  try {
-    const parsed = new URL(url.trim(), window.location.origin);
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return parsed.href;
-    }
-  } catch {
-    // invalid URL
-  }
-  return null;
-}
-
-function sanitizeColor(color) {
-  if (!color || typeof color !== 'string') return '#3b82f7';
-  const trimmed = color.trim();
-  if (/^#[0-9a-fA-F]{3,8}$/.test(trimmed)) return trimmed;
-  return '#3b82f7';
-}
-
 function renderSubjectIcon(subject) {
-  const icon = (subject && (subject.icon || subject.emoji)) || '📚';
+  const icon = sanitizeIcon(subject && (subject.icon || subject.emoji), '📚');
   if (/^[a-z0-9_]+$/.test(icon)) {
     return `<span class="material-symbols-rounded">${escapeHtml(icon)}</span>`;
   }
@@ -156,6 +114,7 @@ function ensureGeneralTasksSubject() {
       code: '',
       color: '#3b82f7',
       icon: '📌',
+      emoji: '📌',
       isPinned: true,
       isGeneralTasks: true,
       contents: [
@@ -175,7 +134,7 @@ function ensureGeneralTasksSubject() {
     generalSubject.isPinned = true;
     generalSubject.isGeneralTasks = true;
     if (!generalSubject.icon) generalSubject.icon = '📌';
-    // Normalize any legacy isCompleted field cleanly
+    generalSubject.emoji = generalSubject.icon;
     (generalSubject.contents || []).forEach(c => {
       if (c.completed === undefined && c.isCompleted !== undefined) {
         c.completed = Boolean(c.isCompleted);
@@ -184,255 +143,6 @@ function ensureGeneralTasksSubject() {
     });
   }
   return generalSubject;
-}
-
-// --- Local Date Utilities (Strictly LocalDate — never UTC toISOString slice!) ---
-function getLocalTodayDateStr() {
-  const now = new Date();
-  const yyyy = now.getFullYear();
-  const mm = String(now.getMonth() + 1).padStart(2, '0');
-  const dd = String(now.getDate()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd}`;
-}
-
-function parseLocalDate(dateStr) {
-  if (!dateStr) return null;
-  const parts = String(dateStr).split('-').map(Number);
-  if (parts.length !== 3 || parts.some(isNaN)) return null;
-  return new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0);
-}
-
-function formatDate(dateStr) {
-  const d = parseLocalDate(dateStr);
-  if (!d) return '';
-  return d.toLocaleDateString(getLanguage(), { month: 'short', day: 'numeric', year: 'numeric' });
-}
-
-function formatShortDate(dateStr) {
-  const d = parseLocalDate(dateStr);
-  if (!d) return '';
-  return d.toLocaleDateString(getLanguage(), { day: '2-digit', month: '2-digit' });
-}
-
-function getExamStatus(dateStr) {
-  const examDate = parseLocalDate(dateStr);
-  if (!examDate) return null;
-
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-
-  const diffTime = examDate.getTime() - today.getTime();
-  const diffDays = Math.round(diffTime / (1000 * 60 * 60 * 24));
-
-  if (diffDays < 0) {
-    const passed = Math.abs(diffDays);
-    return {
-      type: 'past',
-      icon: 'history',
-      badgeClass: 'exam-past',
-      text: passed === 1 ? t('passed_yesterday') : t('days_ago', { days: passed }),
-      days: diffDays
-    };
-  } else if (diffDays === 0) {
-    return {
-      type: 'urgent',
-      icon: 'priority_high',
-      badgeClass: 'exam-urgent',
-      text: t('exam_today'),
-      days: 0
-    };
-  } else if (diffDays === 1) {
-    return {
-      type: 'urgent',
-      icon: 'warning',
-      badgeClass: 'exam-urgent',
-      text: t('exam_tomorrow'),
-      days: 1
-    };
-  } else if (diffDays <= 3) {
-    return {
-      type: 'urgent',
-      icon: 'alarm',
-      badgeClass: 'exam-urgent',
-      text: `${t('exam_in_days', { days: diffDays })} (${formatDate(dateStr)})`,
-      days: diffDays
-    };
-  } else if (diffDays <= 7) {
-    return {
-      type: 'soon',
-      icon: 'event',
-      badgeClass: 'exam-soon',
-      text: `${t('exam_in_days', { days: diffDays })} (${formatDate(dateStr)})`,
-      days: diffDays
-    };
-  } else {
-    return {
-      type: 'future',
-      icon: 'event',
-      badgeClass: 'exam-future',
-      text: `${t('exam_in_days', { days: diffDays })} (${formatDate(dateStr)})`,
-      days: diffDays
-    };
-  }
-}
-
-// --- Next Exam Calculation for a Subject ---
-function getSubjectNextExam(subject) {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-
-  let nearestUpcoming = null;
-  let nearestUpcomingDiff = Infinity;
-  let latestPast = null;
-  let latestPastDiff = -Infinity;
-
-  (subject.contents || []).forEach(content => {
-    if (!content.examDate) return;
-    const d = parseLocalDate(content.examDate);
-    if (!d) return;
-
-    const diff = d.getTime() - today.getTime();
-    if (diff >= 0) {
-      if (diff < nearestUpcomingDiff) {
-        nearestUpcomingDiff = diff;
-        nearestUpcoming = {
-          dateStr: content.examDate,
-          date: d,
-          contentId: content.id,
-          contentTitle: content.title,
-          days: Math.round(diff / (1000 * 60 * 60 * 24))
-        };
-      }
-    } else {
-      if (diff > latestPastDiff) {
-        latestPastDiff = diff;
-        latestPast = {
-          dateStr: content.examDate,
-          date: d,
-          contentId: content.id,
-          contentTitle: content.title,
-          days: Math.round(diff / (1000 * 60 * 60 * 24))
-        };
-      }
-    }
-  });
-
-  return { nearestUpcoming, latestPast };
-}
-
-// --- Chronological Sorting ---
-function sortSubjectsChronologically(subjects) {
-  const pinned = [];
-  const unpinned = [];
-
-  subjects.forEach(s => {
-    if (isGeneralSubject(s)) {
-      pinned.push(s);
-    } else {
-      unpinned.push(s);
-    }
-  });
-
-  unpinned.sort((a, b) => {
-    const examA = getSubjectNextExam(a);
-    const examB = getSubjectNextExam(b);
-
-    const hasUpcomingA = Boolean(examA.nearestUpcoming);
-    const hasUpcomingB = Boolean(examB.nearestUpcoming);
-
-    if (hasUpcomingA && hasUpcomingB) {
-      const diff = examA.nearestUpcoming.date.getTime() - examB.nearestUpcoming.date.getTime();
-      if (diff !== 0) return diff;
-      return a.name.localeCompare(b.name);
-    }
-    if (hasUpcomingA && !hasUpcomingB) return -1;
-    if (!hasUpcomingA && hasUpcomingB) return 1;
-
-    const hasPastA = Boolean(examA.latestPast);
-    const hasPastB = Boolean(examB.latestPast);
-
-    if (hasPastA && hasPastB) {
-      const diff = examB.latestPast.date.getTime() - examA.latestPast.date.getTime();
-      if (diff !== 0) return diff;
-    } else if (hasPastA && !hasPastB) {
-      return -1;
-    } else if (!hasPastA && hasPastB) {
-      return 1;
-    }
-
-    return a.name.localeCompare(b.name);
-  });
-
-  return [...pinned, ...unpinned];
-}
-
-function sortContentsChronologically(contents) {
-  return [...contents].sort((a, b) => {
-    const dateA = parseLocalDate(a.examDate);
-    const dateB = parseLocalDate(b.examDate);
-
-    if (dateA && dateB) {
-      return dateA.getTime() - dateB.getTime();
-    }
-    if (dateA && !dateB) return -1;
-    if (!dateA && dateB) return 1;
-    return (a.title || '').localeCompare(b.title || '');
-  });
-}
-
-// --- Progress Calculation ---
-function isContentCompleted(content) {
-  if (!content) return false;
-  if (content.todos && content.todos.length > 0) {
-    return content.todos.every(td => td.completed);
-  }
-  return Boolean(content.completed);
-}
-
-function getContentProgress(content) {
-  const todos = content.todos || [];
-  const total = todos.length;
-  if (total === 0) {
-    const isDone = Boolean(content.completed);
-    return {
-      total: 1,
-      completed: isDone ? 1 : 0,
-      percent: isDone ? 100 : 0,
-      hasTodos: false
-    };
-  }
-
-  const completed = todos.filter(td => td.completed).length;
-  const percent = Math.round((completed / total) * 100);
-  return {
-    total,
-    completed,
-    percent,
-    hasTodos: true
-  };
-}
-
-function getSubjectProgress(subject) {
-  const contents = subject.contents || [];
-  let total = 0;
-  let completed = 0;
-  let hasAnyTodos = false;
-
-  contents.forEach(c => {
-    const p = getContentProgress(c);
-    total += p.total;
-    completed += p.completed;
-    if (p.hasTodos) hasAnyTodos = true;
-  });
-
-  const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
-  return { total, completed, percent, contentsCount: contents.length, hasAnyTodos };
-}
-
-function isSubjectAllDone(subject) {
-  const contents = subject.contents || [];
-  if (contents.length === 0) return false;
-  return contents.every(c => isContentCompleted(c));
 }
 
 // Overall Semester KPIs — strictly excludes General Tasks (pinned subject)
@@ -485,8 +195,8 @@ function loadSemesterDates() {
     if (!raw) return;
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object') {
-      state.semesterStartDate = typeof parsed.startDate === 'string' ? parsed.startDate : '';
-      state.semesterEndDate = typeof parsed.endDate === 'string' ? parsed.endDate : '';
+      state.semesterStartDate = sanitizeDateStr(parsed.startDate) || '';
+      state.semesterEndDate = sanitizeDateStr(parsed.endDate) || '';
     }
   } catch {
     // ignore invalid stored semester dates
@@ -510,16 +220,16 @@ function getPersistedPayload() {
 
 function applySyncedSemesterDates(semesterDates) {
   if (!semesterDates || typeof semesterDates !== 'object') return false;
-  const start = typeof semesterDates.startDate === 'string' ? semesterDates.startDate : '';
-  const end = typeof semesterDates.endDate === 'string' ? semesterDates.endDate : '';
+  const start = sanitizeDateStr(semesterDates.startDate) || '';
+  const end = sanitizeDateStr(semesterDates.endDate) || '';
   if (!start && !end) return false;
   saveSemesterDates(start, end);
   return true;
 }
 
 function saveSemesterDates(startDate, endDate) {
-  state.semesterStartDate = startDate || '';
-  state.semesterEndDate = endDate || '';
+  state.semesterStartDate = sanitizeDateStr(startDate) || '';
+  state.semesterEndDate = sanitizeDateStr(endDate) || '';
   try {
     localStorage.setItem(SEMESTER_DATES_KEY, JSON.stringify({
       startDate: state.semesterStartDate,
@@ -528,25 +238,6 @@ function saveSemesterDates(startDate, endDate) {
   } catch {
     // ignore storage quota errors
   }
-}
-
-function getSemesterElapsedStats(startDateStr, endDateStr) {
-  const start = parseLocalDate(startDateStr);
-  const end = parseLocalDate(endDateStr);
-  if (!start || !end || end.getTime() <= start.getTime()) {
-    return { configured: false, percent: 0, elapsedDays: 0, totalDays: 0 };
-  }
-
-  const msPerDay = 1000 * 60 * 60 * 24;
-  const totalDays = Math.round((end.getTime() - start.getTime()) / msPerDay);
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-
-  const rawElapsedDays = Math.round((today.getTime() - start.getTime()) / msPerDay);
-  const elapsedDays = Math.min(totalDays, Math.max(0, rawElapsedDays));
-  const percent = Math.min(100, Math.max(0, Math.round((elapsedDays / totalDays) * 100)));
-
-  return { configured: true, percent, elapsedDays, totalDays };
 }
 
 async function openSemesterDatesDialog() {
@@ -673,9 +364,17 @@ async function syncToServer(skipCloud = false) {
         if (state.localUpdatedAt === syncTimestamp) {
           setCloudDirty(false);
         }
+      } else {
+        setCloudDirty(true);
+        console.warn('[Gorit Cloud] Save failed:', cloudRes?.reason || cloudRes?.error || 'unknown');
+        if (!syncToServer._lastErrorToastAt || Date.now() - syncToServer._lastErrorToastAt > 15000) {
+          syncToServer._lastErrorToastAt = Date.now();
+          showToast(t('cloud_sync_error_toast'), 'danger');
+        }
       }
     }
   } catch (err) {
+    setCloudDirty(true);
     console.warn('[Gorit Cloud] Sync warning:', err);
   } finally {
     isSyncingToServer = false;
@@ -757,7 +456,7 @@ async function loadFromStorage() {
   }
 
   if (localData && localData.length > 0) {
-    state.subjects = localData;
+    state.subjects = normalizeSubjectsList(localData);
   }
   ensureGeneralTasksSubject();
   renderApp();
@@ -770,7 +469,8 @@ async function loadFromStorage() {
     const res = await fetch('/api/data');
     if (res.ok) {
       const serverData = await res.json();
-      const subjects = Array.isArray(serverData) ? serverData : (serverData.subjects || []);
+      const rawSubjects = Array.isArray(serverData) ? serverData : (serverData.subjects || []);
+      const subjects = normalizeSubjectsList(rawSubjects);
       const serverDates = !Array.isArray(serverData) ? serverData.semesterDates : null;
       const serverUpdatedAt = (!Array.isArray(serverData) && typeof serverData.updatedAt === 'string')
         ? serverData.updatedAt
@@ -922,7 +622,7 @@ function renderStats() {
   if (progressEl) {
     if (sem.configured) {
       const daysRatio = `(${t('stat_semester_days_ratio', { elapsed: sem.elapsedDays, total: sem.totalDays })})`;
-      progressEl.innerHTML = `${sem.percent}% <span class="stat-ratio-sub">${daysRatio}</span>`;
+      progressEl.innerHTML = `${sem.percent}% <span class="stat-ratio-sub">${escapeHtml(daysRatio)}</span>`;
     } else {
       progressEl.textContent = '--%';
     }
@@ -1169,9 +869,12 @@ function renderStudiesView() {
     const allDone = isSubjectAllDone(subject);
     const contentsCount = (subject.contents || []).length;
 
+    const safeSubIdAttr = escapeHtml(subject.id);
+    const safeSubIdJs = escapeJsAttr(subject.id);
+
     html += `
       <div class="subject-card ${isSubjectExpanded ? 'is-expanded' : ''} ${isPinned ? 'is-pinned' : ''}"
-           id="subject-card-${subject.id}"
+           id="subject-card-${safeSubIdAttr}"
            style="--subject-color: ${color}">
 
         <!-- Subject Header (Click / Keyboard to expand) — Share button lives ONLY inside drawer -->
@@ -1180,8 +883,8 @@ function renderStudiesView() {
           role="button"
           tabindex="0"
           aria-expanded="${isSubjectExpanded}"
-          onclick="toggleSubject('${subject.id}', event)"
-          onkeydown="if((event.key==='Enter'||event.key===' ') && event.target===this){event.preventDefault();toggleSubject('${subject.id}', event);}">
+          onclick="toggleSubject('${safeSubIdJs}', event)"
+          onkeydown="if((event.key==='Enter'||event.key===' ') && event.target===this){event.preventDefault();toggleSubject('${safeSubIdJs}', event);}">
           <div class="subject-icon-box">
             ${renderSubjectIcon(subject)}
           </div>
@@ -1230,18 +933,18 @@ function renderStudiesView() {
                 <!-- M3 Expressive Connected Button Group -->
                 <div class="m3-btn-group contents-header-group">
                   ${!isPinned ? `
-                    <button type="button" class="m3-btn-group-item m3-group-sky" onclick="handleShareSubject('${subject.id}', event, this)" title="${escapeHtml(t('share_subject_btn'))}">
+                    <button type="button" class="m3-btn-group-item m3-group-sky" onclick="handleShareSubject('${safeSubIdJs}', event, this)" title="${escapeHtml(t('share_subject_btn'))}">
                       <span class="material-symbols-rounded icon-sm">share</span>
                       <span>${t('share_subject_btn')}</span>
                     </button>
                   ` : ''}
                   ${contentsCount > 0 ? `
-                    <button type="button" class="m3-btn-group-item ${allDone ? 'm3-group-orange' : 'm3-group-emerald'}" data-role="toggle-all-subject" onclick="toggleAllSubjectContents('${subject.id}', event)" title="${escapeHtml(t('toggle_subject_all_tooltip'))}">
+                    <button type="button" class="m3-btn-group-item ${allDone ? 'm3-group-orange' : 'm3-group-emerald'}" data-role="toggle-all-subject" onclick="toggleAllSubjectContents('${safeSubIdJs}', event)" title="${escapeHtml(t('toggle_subject_all_tooltip'))}">
                       <span class="material-symbols-rounded icon-sm">${allDone ? 'restart_alt' : 'done_all'}</span>
                       <span>${allDone ? t('reset_all') : t('complete_all')}</span>
                     </button>
                   ` : ''}
-                  <button type="button" class="m3-btn-group-item m3-group-blue" onclick="openAddContentModal('${subject.id}', event)">
+                  <button type="button" class="m3-btn-group-item m3-group-blue" onclick="openAddContentModal('${safeSubIdJs}', event)">
                     ${PLUS_ICON}
                     <span>${t('add_content')}</span>
                   </button>
@@ -1286,11 +989,12 @@ function renderStudiesView() {
 // --- Render: Contents inside a Subject ---
 function renderContentsList(subject, searchQueryLower = '') {
   const contents = subject.contents || [];
+  const safeSubIdJs = escapeJsAttr(subject.id);
   if (contents.length === 0) {
     return `
       <div style="text-align: center; padding: 1.4rem; background: var(--bg-surface); border-radius: var(--radius-md); border: 1px dashed var(--border-color);">
         <p style="font-size: 0.86rem; color: var(--text-muted); margin-bottom: 0.65rem;">${t('no_contents_in_subject')}</p>
-        <button type="button" class="btn btn-tonal btn-sm" onclick="openAddContentModal('${subject.id}', event)">
+        <button type="button" class="btn btn-tonal btn-sm" onclick="openAddContentModal('${safeSubIdJs}', event)">
           ${PLUS_ICON} <span>${t('add_first_content')}</span>
         </button>
       </div>
@@ -1300,6 +1004,9 @@ function renderContentsList(subject, searchQueryLower = '') {
   const sorted = sortContentsChronologically(contents);
 
   return sorted.map(content => {
+    const safeCntIdAttr = escapeHtml(content.id);
+    const safeCntIdJs = escapeJsAttr(content.id);
+    const safeExamDateAttr = escapeHtml(sanitizeDateStr(content.examDate) || '');
     const matchesTodoSearch = Boolean(searchQueryLower) && (content.todos || []).some(
       td => (td.title || '').toLowerCase().includes(searchQueryLower)
     );
@@ -1321,7 +1028,7 @@ function renderContentsList(subject, searchQueryLower = '') {
           <button
             type="button"
             class="pill-clear-date-btn"
-            onclick="clearContentExamDate('${subject.id}', '${content.id}', event)"
+            onclick="clearContentExamDate('${safeSubIdJs}', '${safeCntIdJs}', event)"
             title="${escapeHtml(t('clear_date_tooltip'))}"
             aria-label="${escapeHtml(t('clear_date_tooltip'))}">
             <span class="material-symbols-rounded">close</span>
@@ -1345,8 +1052,8 @@ function renderContentsList(subject, searchQueryLower = '') {
           <input
             type="date"
             class="quick-date-input"
-            value="${content.examDate || ''}"
-            onchange="handleInlineDateChange('${subject.id}', '${content.id}', this.value)"
+            value="${safeExamDateAttr}"
+            onchange="handleInlineDateChange('${safeSubIdJs}', '${safeCntIdJs}', this.value)"
           />
         </label>
       </div>
@@ -1355,25 +1062,25 @@ function renderContentsList(subject, searchQueryLower = '') {
     const contentProgressText = buildContentProgressText(content, progress, isCompleted);
 
     return `
-      <div class="content-item-card ${isExpanded ? 'is-expanded' : ''} ${isCompleted ? 'is-completed' : ''}" id="content-card-${content.id}">
+      <div class="content-item-card ${isExpanded ? 'is-expanded' : ''} ${isCompleted ? 'is-completed' : ''}" id="content-card-${safeCntIdAttr}">
         <!-- Content Header (Single checkbox control — no redundant button inside drawer!) -->
         <div
           class="content-item-header"
           role="button"
           tabindex="0"
           aria-expanded="${isExpanded}"
-          onclick="toggleContent('${content.id}', event)"
-          onkeydown="if((event.key==='Enter'||event.key===' ') && event.target===this){event.preventDefault();toggleContent('${content.id}', event);}">
+          onclick="toggleContent('${safeCntIdJs}', event)"
+          onkeydown="if((event.key==='Enter'||event.key===' ') && event.target===this){event.preventDefault();toggleContent('${safeCntIdJs}', event);}">
           <div class="content-header-main">
             <div class="content-check-wrap" onclick="event.stopPropagation()" title="${escapeHtml(isCompleted ? t('mark_as_pending') : t('mark_as_completed'))}">
               <input
                 type="checkbox"
                 class="content-checkbox"
-                id="content-chk-${content.id}"
+                id="content-chk-${safeCntIdAttr}"
                 ${isCompleted ? 'checked' : ''}
                 ${isIndeterminate ? 'data-indeterminate="true"' : ''}
                 onclick="event.stopPropagation()"
-                onchange="toggleContentCompleted('${subject.id}', '${content.id}', this.checked, event)"
+                onchange="toggleContentCompleted('${safeSubIdJs}', '${safeCntIdJs}', this.checked, event)"
                 aria-label="${escapeHtml(t('mark_content_aria', { title: content.title }))}"
               />
             </div>
@@ -1402,10 +1109,10 @@ function renderContentsList(subject, searchQueryLower = '') {
           </div>
 
           <div class="content-header-actions">
-            <button type="button" class="btn-icon" title="${escapeHtml(t('edit_content'))}" aria-label="${escapeHtml(t('edit_content'))}" onclick="openEditContentModal('${subject.id}', '${content.id}', event)">
+            <button type="button" class="btn-icon" title="${escapeHtml(t('edit_content'))}" aria-label="${escapeHtml(t('edit_content'))}" onclick="openEditContentModal('${safeSubIdJs}', '${safeCntIdJs}', event)">
               <span class="material-symbols-rounded icon-sm">edit</span>
             </button>
-            <button type="button" class="btn-icon btn-icon-danger" title="${escapeHtml(t('delete_content'))}" aria-label="${escapeHtml(t('delete_content'))}" onclick="deleteContent('${subject.id}', '${content.id}', event)">
+            <button type="button" class="btn-icon btn-icon-danger" title="${escapeHtml(t('delete_content'))}" aria-label="${escapeHtml(t('delete_content'))}" onclick="deleteContent('${safeSubIdJs}', '${safeCntIdJs}', event)">
               <span class="material-symbols-rounded icon-sm">delete</span>
             </button>
             <div class="content-chevron" aria-hidden="true">
@@ -1418,36 +1125,36 @@ function renderContentsList(subject, searchQueryLower = '') {
         <div class="content-tasks-drawer-wrapper">
           <div class="content-tasks-drawer">
             <div class="content-tasks-drawer-inner">
-              <div class="todo-list" id="todo-list-${content.id}">
+              <div class="todo-list" id="todo-list-${safeCntIdAttr}">
                 ${renderTodos(subject.id, content)}
               </div>
 
               <!-- Quick Inline Add Todo with Visual Date Feedback & Daily Reminder Toggle -->
-              <form class="add-todo-inline" onsubmit="handleInlineAddTodo('${subject.id}', '${content.id}', event)">
+              <form class="add-todo-inline" onsubmit="handleInlineAddTodo('${safeSubIdJs}', '${safeCntIdJs}', event)">
                 <input
                   type="text"
                   class="add-todo-input"
-                  id="input-todo-${content.id}"
+                  id="input-todo-${safeCntIdAttr}"
                   placeholder="${escapeHtml(t('add_task_placeholder'))}"
                   autocomplete="off"
                 />
                 <div class="add-todo-controls">
-                  <label class="todo-date-picker-label" id="label-todo-date-${content.id}" title="${escapeHtml(t('due_date_label'))}">
+                  <label class="todo-date-picker-label" id="label-todo-date-${safeCntIdAttr}" title="${escapeHtml(t('due_date_label'))}">
                     <span class="material-symbols-rounded">alarm</span>
-                    <span class="todo-date-preview-text" id="preview-todo-date-${content.id}" style="display:none;"></span>
+                    <span class="todo-date-preview-text" id="preview-todo-date-${safeCntIdAttr}" style="display:none;"></span>
                     <input
                       type="date"
-                      id="input-todo-date-${content.id}"
+                      id="input-todo-date-${safeCntIdAttr}"
                       class="todo-date-input"
                       title="${escapeHtml(t('due_date_label'))}"
-                      onchange="handleInlineTodoDateChange('${content.id}', this.value)"
+                      onchange="handleInlineTodoDateChange('${safeCntIdJs}', this.value)"
                     />
                   </label>
                   <button
                     type="button"
                     class="todo-action-icon-btn todo-inline-daily-btn"
-                    id="input-todo-daily-${content.id}"
-                    onclick="toggleInlineDailyReminderBtn('${content.id}')"
+                    id="input-todo-daily-${safeCntIdAttr}"
+                    onclick="toggleInlineDailyReminderBtn('${safeCntIdJs}')"
                     title="${escapeHtml(t('daily_reminder_tooltip'))}"
                     aria-label="${escapeHtml(t('daily_reminder_tooltip'))}">
                     <span class="material-symbols-rounded">event_repeat</span>
@@ -1465,30 +1172,6 @@ function renderContentsList(subject, searchQueryLower = '') {
   }).join('');
 }
 
-// --- Prioritize / Sort Todos (Strictly LocalDate!) ---
-function sortTodosByPriority(todos) {
-  const todayStr = getLocalTodayDateStr();
-  return [...todos].sort((a, b) => {
-    if (a.completed !== b.completed) return a.completed ? 1 : -1;
-
-    const aDueTodayOrPast = Boolean(a.dueDate && a.dueDate <= todayStr);
-    const bDueTodayOrPast = Boolean(b.dueDate && b.dueDate <= todayStr);
-    if (aDueTodayOrPast !== bDueTodayOrPast) return aDueTodayOrPast ? -1 : 1;
-
-    if (Boolean(a.dailyReminder) !== Boolean(b.dailyReminder)) {
-      return a.dailyReminder ? -1 : 1;
-    }
-
-    if (a.dueDate && b.dueDate) {
-      return a.dueDate.localeCompare(b.dueDate);
-    }
-    if (a.dueDate && !b.dueDate) return -1;
-    if (!a.dueDate && b.dueDate) return 1;
-
-    return 0;
-  });
-}
-
 // --- Render: Todos inside a Content ---
 function renderTodos(subjectId, content) {
   const todos = content.todos || [];
@@ -1498,8 +1181,14 @@ function renderTodos(subjectId, content) {
 
   const sortedTodos = sortTodosByPriority(todos);
   const todayStr = getLocalTodayDateStr();
+  const safeSubIdJs = escapeJsAttr(subjectId);
+  const safeCntIdJs = escapeJsAttr(content.id);
 
   return sortedTodos.map(todo => {
+    const safeTodoIdAttr = escapeHtml(todo.id);
+    const safeTodoIdJs = escapeJsAttr(todo.id);
+    const safeDueDateAttr = escapeHtml(sanitizeDateStr(todo.dueDate) || '');
+
     let dueBadgeHtml = '';
     if (todo.dueDate) {
       let dueClass = '';
@@ -1521,7 +1210,7 @@ function renderTodos(subjectId, content) {
           <button
             type="button"
             class="pill-clear-date-btn"
-            onclick="clearTodoDueDate('${subjectId}', '${content.id}', '${todo.id}', event)"
+            onclick="clearTodoDueDate('${safeSubIdJs}', '${safeCntIdJs}', '${safeTodoIdJs}', event)"
             title="${escapeHtml(t('clear_date_tooltip'))}"
             aria-label="${escapeHtml(t('clear_date_tooltip'))}">
             <span class="material-symbols-rounded">close</span>
@@ -1535,12 +1224,12 @@ function renderTodos(subjectId, content) {
       : '';
 
     return `
-      <div class="todo-row ${todo.completed ? 'completed' : ''}" data-todo-id="${todo.id}">
+      <div class="todo-row ${todo.completed ? 'completed' : ''}" data-todo-id="${safeTodoIdAttr}">
         <input
           type="checkbox"
           class="todo-checkbox"
           ${todo.completed ? 'checked' : ''}
-          onchange="toggleTodoStatus('${subjectId}', '${content.id}', '${todo.id}', this.checked, this)"
+          onchange="toggleTodoStatus('${safeSubIdJs}', '${safeCntIdJs}', '${safeTodoIdJs}', this.checked, this)"
           aria-label="${escapeHtml(todo.title)}"
         />
         <span
@@ -1548,14 +1237,14 @@ function renderTodos(subjectId, content) {
           contenteditable="true"
           spellcheck="false"
           title="${escapeHtml(t('click_to_edit_task'))}"
-          onblur="handleTodoTitleBlur('${subjectId}', '${content.id}', '${todo.id}', this)"
+          onblur="handleTodoTitleBlur('${safeSubIdJs}', '${safeCntIdJs}', '${safeTodoIdJs}', this)"
           onkeydown="handleTodoTitleKeydown(event, this)">${escapeHtml(todo.title)}</span>
 
         <div class="todo-actions-wrap">
           <button
             type="button"
             class="todo-action-icon-btn ${todo.dailyReminder ? 'is-active' : ''}"
-            onclick="toggleTodoDailyReminder('${subjectId}', '${content.id}', '${todo.id}', event)"
+            onclick="toggleTodoDailyReminder('${safeSubIdJs}', '${safeCntIdJs}', '${safeTodoIdJs}', event)"
             title="${escapeHtml(t('daily_reminder_tooltip'))}"
             aria-label="${escapeHtml(t('daily_reminder_tooltip'))}">
             <span class="material-symbols-rounded">event_repeat</span>
@@ -1566,8 +1255,8 @@ function renderTodos(subjectId, content) {
             <input
               type="date"
               class="todo-date-input"
-              value="${todo.dueDate || ''}"
-              onchange="handleTodoDueDateChange('${subjectId}', '${content.id}', '${todo.id}', this.value, event)"
+              value="${safeDueDateAttr}"
+              onchange="handleTodoDueDateChange('${safeSubIdJs}', '${safeCntIdJs}', '${safeTodoIdJs}', this.value, event)"
             />
           </label>
 
@@ -1577,7 +1266,7 @@ function renderTodos(subjectId, content) {
             class="todo-delete-btn"
             title="${escapeHtml(t('delete_task'))}"
             aria-label="${escapeHtml(t('delete_task'))}"
-            onclick="deleteTodo('${subjectId}', '${content.id}', '${todo.id}', event)">
+            onclick="deleteTodo('${safeSubIdJs}', '${safeCntIdJs}', '${safeTodoIdJs}', event)">
             <span class="material-symbols-rounded">delete</span>
           </button>
         </div>
@@ -1732,8 +1421,11 @@ function buildSemesterSubjectItemHtml(subject) {
     ? t('tasks_ratio', { completed: progress.completed, total: progress.total })
     : t('completed_ratio', { completed: progress.completed, total: progress.total });
 
+  const safeSubIdAttr = escapeHtml(subject.id);
+  const safeSubIdJs = escapeJsAttr(subject.id);
+
   return `
-    <div class="subject-manage-item ${isPinned ? 'is-pinned' : ''} ${isEditing ? 'is-editing' : ''}" id="semester-item-${subject.id}" style="border-left: 6px solid ${color}">
+    <div class="subject-manage-item ${isPinned ? 'is-pinned' : ''} ${isEditing ? 'is-editing' : ''}" id="semester-item-${safeSubIdAttr}" style="border-left: 6px solid ${color}">
       <div class="subject-manage-top">
         <div class="subject-manage-info">
           <div class="subject-icon-box" style="--subject-color: ${color}">
@@ -1762,19 +1454,19 @@ function buildSemesterSubjectItemHtml(subject) {
       <!-- Dedicated Bottom Row: M3 Expressive Connected Button Group -->
       <div class="subject-manage-actions">
         <div class="m3-btn-group m3-btn-group-full">
-          <button type="button" class="m3-btn-group-item m3-group-blue" onclick="openAddContentModal('${subject.id}', event)" title="${escapeHtml(t('add_content'))}">
+          <button type="button" class="m3-btn-group-item m3-group-blue" onclick="openAddContentModal('${safeSubIdJs}', event)" title="${escapeHtml(t('add_content'))}">
             ${PLUS_ICON} <span>${t('content_btn')}</span>
           </button>
-          <button type="button" class="m3-btn-group-item m3-group-sky" onclick="editSubject('${subject.id}')" title="${escapeHtml(t('edit_btn'))}">
+          <button type="button" class="m3-btn-group-item m3-group-sky" onclick="editSubject('${safeSubIdJs}')" title="${escapeHtml(t('edit_btn'))}">
             <span class="material-symbols-rounded icon-sm">edit</span>
             <span>${t('edit_btn')}</span>
           </button>
           ${!isPinned ? `
-            <button type="button" class="m3-btn-group-item m3-group-emerald" onclick="handleShareSubject('${subject.id}', event, this)" title="${escapeHtml(t('share_subject_btn'))}">
+            <button type="button" class="m3-btn-group-item m3-group-emerald" onclick="handleShareSubject('${safeSubIdJs}', event, this)" title="${escapeHtml(t('share_subject_btn'))}">
               <span class="material-symbols-rounded icon-sm">share</span>
               <span>${t('share_subject_btn')}</span>
             </button>
-            <button type="button" class="m3-btn-group-item m3-group-danger" onclick="deleteSubject('${subject.id}')" title="${escapeHtml(t('delete_btn'))}">
+            <button type="button" class="m3-btn-group-item m3-group-danger" onclick="deleteSubject('${safeSubIdJs}')" title="${escapeHtml(t('delete_btn'))}">
               <span class="material-symbols-rounded icon-sm">delete</span>
               <span>${t('delete_btn')}</span>
             </button>
@@ -1993,7 +1685,7 @@ function selectIcon(iconName) {
 }
 
 function selectCustomEmoji(val) {
-  const emoji = (val || '').trim();
+  const emoji = sanitizeIcon(val, '');
   if (!emoji) return;
   state.selectedIcon = emoji;
   const hiddenInput = document.getElementById('selected-icon-input');
@@ -2275,7 +1967,7 @@ async function handleSaveSubject(event) {
   const code = codeInput ? codeInput.value.trim() : '';
 
   const newSubject = {
-    id: 'sub-' + Date.now(),
+    id: generateSafeId('sub'),
     name,
     icon,
     emoji: icon,
@@ -2391,7 +2083,7 @@ function openAddContentModal(subjectId, event) {
   const subjectSelect = document.getElementById('content-modal-subject-select');
   if (subjectSelect) {
     subjectSelect.innerHTML = state.subjects.map(s => `
-      <option value="${s.id}" ${s.id === subjectId ? 'selected' : ''}>
+      <option value="${escapeHtml(s.id)}" ${s.id === subjectId ? 'selected' : ''}>
         ${escapeHtml(s.name)}
       </option>
     `).join('');
@@ -2423,7 +2115,7 @@ function openEditContentModal(subjectId, contentId, event) {
   const subjectSelect = document.getElementById('content-modal-subject-select');
   if (subjectSelect) {
     subjectSelect.innerHTML = state.subjects.map(s => `
-      <option value="${s.id}" ${s.id === subjectId ? 'selected' : ''}>
+      <option value="${escapeHtml(s.id)}" ${s.id === subjectId ? 'selected' : ''}>
         ${escapeHtml(s.name)}
       </option>
     `).join('');
@@ -2494,9 +2186,9 @@ async function handleSaveContentModal(event) {
     }
 
     const newContent = {
-      id: 'cnt-' + Date.now(),
+      id: generateSafeId('cnt'),
       title,
-      examDate: examDate || null,
+      examDate: sanitizeDateStr(examDate),
       notes: '',
       todos: [],
       completed: false
@@ -2639,10 +2331,10 @@ function handleInlineAddTodo(subjectId, contentId, event) {
 
   content.todos = content.todos || [];
   content.todos.push({
-    id: 'td-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5),
+    id: generateSafeId('td'),
     title: text,
     completed: false,
-    dueDate,
+    dueDate: sanitizeDateStr(dueDate),
     dailyReminder
   });
 
@@ -2714,8 +2406,10 @@ function toggleTodoStatus(subjectId, contentId, todoId, completed, checkboxEl = 
   content.completed = allCompleted;
 
   // Immediate visual feedback on the row so spring checkbox bounce plays uninterrupted
+  const safeCntSel = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(contentId) : contentId;
+  const safeTodoSel = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(todoId) : todoId;
   const rowEl = checkboxEl?.closest?.('.todo-row')
-    || document.querySelector(`#todo-list-${contentId} .todo-row[data-todo-id="${todoId}"]`);
+    || document.querySelector(`#todo-list-${safeCntSel} .todo-row[data-todo-id="${safeTodoSel}"]`);
   if (rowEl) {
     rowEl.classList.toggle('completed', completed);
   }
@@ -2886,7 +2580,7 @@ function importData(event) {
         ? data
         : (data && typeof data === 'object' && Array.isArray(data.subjects) ? data.subjects : null);
       if (subjects) {
-        state.subjects = subjects;
+        state.subjects = normalizeSubjectsList(subjects);
         if (!Array.isArray(data) && data.semesterDates) {
           applySyncedSemesterDates(data.semesterDates);
         }
@@ -3067,11 +2761,12 @@ function renderAccountModal() {
   const validUntilFormatted = cambluValidUntil ? new Date(cambluValidUntil).toLocaleDateString(locale) : null;
   const isCambluComum = Boolean(!isPro && proStatus?.cambluClube?.active && Number(proStatus?.cambluClube?.tierCode) === 1);
 
-  const safeDisplayName = escapeHtml(user.displayName || t('account_default_student'));
+  const rawDisplayName = user.displayName || t('account_default_student');
+  const safeDisplayName = escapeHtml(rawDisplayName);
   const safeEmail = escapeHtml(user.email || '');
   const photoHtml = buildGoogleProfileAvatarHtml({
     photoUrl: user.photoURL,
-    displayName: safeDisplayName,
+    displayName: rawDisplayName,
     isPro
   });
 
@@ -3163,8 +2858,8 @@ function renderAccountModal() {
       <div class="google-profile-row" style="display:flex;flex-direction:column;gap:0.45rem;">
         <div class="account-cloud-header">
           <div class="account-cloud-status" style="color:#1f1f1f;">
-            <span class="cloud-dot ${isPro ? (state.isSyncingCloud ? 'syncing' : 'active') : ''}"></span>
-            <span>${isPro ? (state.isSyncingCloud ? t('cloud_sync_status_pending') : t('cloud_sync_status_synced')) : t('cloud_sync_status_offline')}</span>
+            <span class="cloud-dot ${isPro ? ((state.isSyncingCloud || isCloudDirty()) ? 'syncing' : 'active') : ''}"></span>
+            <span>${isPro ? ((state.isSyncingCloud || isCloudDirty()) ? t('cloud_sync_status_pending') : t('cloud_sync_status_synced')) : t('cloud_sync_status_offline')}</span>
           </div>
           ${isPro ? `
             <button type="button" class="btn btn-outline btn-sm" onclick="handleManualCloudSync()" ${state.isSyncingCloud ? 'disabled' : ''}>
@@ -3197,7 +2892,9 @@ function openAccountModal() {
   modal.classList.add('is-open');
 
   if (state.currentUser) {
+    const targetUid = state.currentUser.uid;
     fetchUserProStatus(state.currentUser).then(() => {
+      if (!state.currentUser || state.currentUser.uid !== targetUid) return;
       state.isPro = isUserPro(state.currentUser);
       renderAccountHeaderBtn();
       if (modal.classList.contains('is-open')) {
@@ -3228,6 +2925,13 @@ async function handleGoogleSignIn() {
 
 async function handleGoogleSignOut() {
   try {
+    if (autosaveDebounceTimer) {
+      clearTimeout(autosaveDebounceTimer);
+      autosaveDebounceTimer = null;
+    }
+    if (state.currentUser && state.isPro && isCloudDirty()) {
+      await syncToServer(false);
+    }
     if (state.cloudUnsubscribe) {
       state.cloudUnsubscribe();
       state.cloudUnsubscribe = null;
@@ -3282,11 +2986,33 @@ function onUserAuthenticated(user) {
 
 async function runUserAuthenticated(user) {
   await storageReadyPromise;
+  if (!auth.currentUser || auth.currentUser.uid !== user.uid) return;
+
+  // Cross-account isolation: if browser storage belonged to a different signed-in UID,
+  // reset local state before reconciling so User A's private subjects never bleed into User B's account.
+  try {
+    const prevOwnerUid = localStorage.getItem(LAST_OWNER_UID_KEY);
+    if (prevOwnerUid && prevOwnerUid !== user.uid) {
+      state.subjects = [];
+      saveSemesterDates('', '');
+      state.localUpdatedAt = null;
+      setLastCloudSync(null);
+      setCloudDirty(false);
+      localStorage.removeItem(LOCAL_UPDATED_AT_KEY);
+      localStorage.removeItem(STORAGE_KEY);
+      ensureGeneralTasksSubject();
+      renderApp();
+    }
+    localStorage.setItem(LAST_OWNER_UID_KEY, user.uid);
+  } catch {
+    // ignore storage errors
+  }
 
   state.currentUser = user;
   renderAccountHeaderBtn();
 
   await fetchUserProStatus(user);
+  if (!auth.currentUser || auth.currentUser.uid !== user.uid) return;
   state.isPro = isUserPro(user);
   renderAccountHeaderBtn();
 
@@ -3304,8 +3030,13 @@ async function runUserAuthenticated(user) {
 
   try {
     const cloudGorit = await loadGoritFromCloud();
+    if (!auth.currentUser || auth.currentUser.uid !== user.uid) return;
+
+    const normalizedCloudSubjects = cloudGorit && Array.isArray(cloudGorit.subjects)
+      ? normalizeSubjectsList(cloudGorit.subjects)
+      : [];
     const cloudHasData = Boolean(
-      cloudGorit && Array.isArray(cloudGorit.subjects) && hasMeaningfulUserData(cloudGorit.subjects, cloudGorit.semesterDates)
+      cloudGorit && Array.isArray(cloudGorit.subjects) && hasMeaningfulUserData(normalizedCloudSubjects, cloudGorit.semesterDates)
     );
     const localHasData = hasMeaningfulUserData(state.subjects, getSemesterDatesObject());
 
@@ -3331,7 +3062,7 @@ async function runUserAuthenticated(user) {
         }
       } else {
         // Fresh device: pull cloud data locally
-        state.subjects = cloudGorit.subjects;
+        state.subjects = normalizedCloudSubjects;
         applySyncedSemesterDates(cloudGorit.semesterDates);
         ensureGeneralTasksSubject();
         const syncedTs = cloudGorit.updatedAt || new Date().toISOString();
@@ -3354,7 +3085,7 @@ async function runUserAuthenticated(user) {
           }
         }
       } else if (cloudTime > localTime) {
-        state.subjects = cloudGorit.subjects;
+        state.subjects = normalizedCloudSubjects;
         applySyncedSemesterDates(cloudGorit.semesterDates);
         ensureGeneralTasksSubject();
         const syncedTs = cloudGorit.updatedAt || new Date().toISOString();
@@ -3388,6 +3119,8 @@ async function runUserAuthenticated(user) {
     }
   }
 
+  if (!auth.currentUser || auth.currentUser.uid !== user.uid) return;
+
   // Real-time listener: strictly accepts only remote versions NEWER than localUpdatedAt
   if (state.cloudUnsubscribe) {
     state.cloudUnsubscribe();
@@ -3395,7 +3128,7 @@ async function runUserAuthenticated(user) {
   }
   state.cloudUnsubscribe = listenGoritCloud((cloudData) => {
     if (!cloudData || !Array.isArray(cloudData.subjects)) return;
-    if (isSyncingToServer || state.isSyncingCloud || autosaveDebounceTimer || hasPendingServerSync || hasPendingCloudSync) {
+    if (isSyncingToServer || state.isSyncingCloud || autosaveDebounceTimer || hasPendingServerSync || hasPendingCloudSync || isCloudDirty()) {
       return;
     }
 
@@ -3403,7 +3136,7 @@ async function runUserAuthenticated(user) {
     const currentLocalTime = state.localUpdatedAt ? (Date.parse(state.localUpdatedAt) || 0) : 0;
 
     if (remoteTime > currentLocalTime && cloudData.updatedAt !== state.lastCloudSync) {
-      state.subjects = cloudData.subjects;
+      state.subjects = normalizeSubjectsList(cloudData.subjects);
       applySyncedSemesterDates(cloudData.semesterDates);
       ensureGeneralTasksSubject();
       stampLocalUpdatedAt(cloudData.updatedAt);
@@ -3601,21 +3334,12 @@ function closeImportShareModal() {
 function confirmImportSharedSubject() {
   if (!pendingImportShareData) return;
 
-  const nowId = Date.now();
-  const newSubject = {
-    ...pendingImportShareData,
-    id: 'sub-' + nowId,
-    color: sanitizeColor(pendingImportShareData.color),
-    contents: (pendingImportShareData.contents || []).map((c, idx) => {
-      const { isCompleted: _legacyIgnored, ...rest } = c;
-      return {
-        ...rest,
-        id: `cnt-${nowId}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-        completed: false,
-        todos: []
-      };
-    })
-  };
+  const newSubject = normalizeSharedSubjectPayload(pendingImportShareData);
+  if (!newSubject) {
+    closeImportShareModal();
+    showToast(t('share_invalid_link_toast'), 'warning');
+    return;
+  }
 
   state.subjects.push(newSubject);
   state.expandedSubjectIds.add(newSubject.id);
@@ -3720,6 +3444,15 @@ if ('serviceWorker' in navigator) {
       });
   });
 }
+
+// Flush debounced autosave immediately when backgrounding tab (crucial on mobile/PWA where beforeunload may not fire)
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && autosaveDebounceTimer) {
+    clearTimeout(autosaveDebounceTimer);
+    autosaveDebounceTimer = null;
+    syncToServer(false);
+  }
+});
 
 window.addEventListener('online', () => {
   if (state.currentUser && state.isPro && isCloudDirty()) {

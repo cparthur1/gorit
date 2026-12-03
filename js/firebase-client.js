@@ -48,19 +48,7 @@ export const db = firestoreDb;
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-// Flashcards Lifetime PRO accounts
-export const LIFETIME_PRO_EMAILS = [
-  'arthur.paludo.c@gmail.com',
-  'clarazanchett@gmail.com',
-  'manuelapinhadias@gmail.com'
-];
-
 export const BACKEND_URL = 'https://flashcards-backend.camblu.workers.dev';
-
-export function isLifetime(user) {
-  if (!user || !user.email) return false;
-  return LIFETIME_PRO_EMAILS.includes(user.email.toLowerCase().trim());
-}
 
 let cachedUserProStatus = null;
 
@@ -69,31 +57,32 @@ let cachedUserProStatus = null;
  */
 export function getUserProStatus(user = auth.currentUser) {
   if (!user) return null;
-  if (isLifetime(user)) {
-    return { uid: user.uid, isPro: true, isLifetimePro: true, proSource: 'whitelist', plan: 'pro_lifetime' };
-  }
   if (cachedUserProStatus && cachedUserProStatus.uid === user.uid) {
     return cachedUserProStatus;
   }
   try {
     const local = localStorage.getItem(`gorit_pro_cache_${user.uid}`);
     if (local) {
-      return JSON.parse(local);
+      const parsed = JSON.parse(local);
+      if (parsed && parsed.uid === user.uid) {
+        return parsed;
+      }
     }
-  } catch (e) {}
+  } catch {
+    // ignore invalid cache
+  }
   return null;
 }
 
 /**
- * Checks whether user has active PRO status (lifetime, stripe subscription or Clube CAMBLU tierCode >= 2)
+ * Checks whether user has active PRO status (lifetime whitelist, Stripe subscription, or Clube CAMBLU tierCode >= 2)
  */
 export function isUserPro(user = auth.currentUser) {
   if (!user) return false;
-  if (isLifetime(user)) return true;
   if (user.pro === true) return true;
 
   const status = getUserProStatus(user);
-  if (status && (!status.uid || status.uid === user.uid)) {
+  if (status && status.uid === user.uid) {
     return Boolean(status.isPro || status.subscription?.status === 'active');
   }
 
@@ -101,7 +90,8 @@ export function isUserPro(user = auth.currentUser) {
 }
 
 /**
- * Validates active subscription status with Flashcards backend (Stripe or Clube CAMBLU)
+ * Validates active subscription status with Flashcards backend (Stripe, Clube CAMBLU, or server whitelist)
+ * and keeps Firebase Auth ID token `pro` custom claim synchronized for Firestore security rules.
  */
 export async function fetchUserProStatus(user = auth.currentUser) {
   if (!user) {
@@ -109,31 +99,34 @@ export async function fetchUserProStatus(user = auth.currentUser) {
     return { isPro: false };
   }
 
-  if (isLifetime(user)) {
-    cachedUserProStatus = { uid: user.uid, isPro: true, isLifetimePro: true, proSource: 'whitelist', plan: 'pro_lifetime' };
-    try { localStorage.setItem(`gorit_pro_cache_${user.uid}`, JSON.stringify(cachedUserProStatus)); } catch (e) {}
-    return cachedUserProStatus;
-  }
-
   try {
     const token = await user.getIdToken();
-    const res = await fetch(`${BACKEND_URL}/api/user/status`, {
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${token}`
-      }
-    });
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 10000) : null;
+    let res;
+    try {
+      res = await fetch(`${BACKEND_URL}/api/user/status`, {
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        signal: controller ? controller.signal : undefined
+      });
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
 
     if (res.ok) {
       const data = await res.json();
+      const resolvedIsPro = Boolean(data.isPro || data.subscription?.status === 'active');
       cachedUserProStatus = {
         uid: user.uid,
-        isPro: Boolean(data.isPro || data.subscription?.status === 'active'),
+        isPro: resolvedIsPro,
         isLifetimePro: Boolean(data.isLifetimePro),
         proSource: data.proSource || data.subscription?.provider || null,
         provider: data.subscription?.provider || data.proSource || null,
-        plan: data.subscription?.plan || 'pro_monthly',
-        status: data.subscription?.status || (data.isPro ? 'active' : 'inactive'),
+        plan: data.subscription?.plan || (data.isLifetimePro ? 'pro_lifetime' : 'pro_monthly'),
+        status: data.subscription?.status || (resolvedIsPro ? 'active' : 'inactive'),
         tier: data.cambluClube?.tier || data.subscription?.tier || null,
         tierCode: Number(data.cambluClube?.tierCode ?? data.subscription?.tierCode ?? 0),
         tierName: data.cambluClube?.tierName || data.subscription?.tierName || null,
@@ -141,7 +134,25 @@ export async function fetchUserProStatus(user = auth.currentUser) {
         cambluClube: data.cambluClube || null,
         subscription: data.subscription || null
       };
-      try { localStorage.setItem(`gorit_pro_cache_${user.uid}`, JSON.stringify(cachedUserProStatus)); } catch (e) {}
+      try {
+        localStorage.setItem(`gorit_pro_cache_${user.uid}`, JSON.stringify(cachedUserProStatus));
+      } catch {
+        // ignore storage quota errors
+      }
+
+      // Sync Firebase Auth custom claim (`pro`) so Firestore security rules (`request.auth.token.pro == true`) succeed immediately
+      if (typeof user.getIdTokenResult === 'function' && typeof user.getIdToken === 'function') {
+        try {
+          const tokenResult = await user.getIdTokenResult();
+          const tokenHasPro = tokenResult?.claims?.pro === true;
+          if (tokenHasPro !== resolvedIsPro) {
+            await user.getIdToken(true);
+          }
+        } catch {
+          // ignore token refresh failure
+        }
+      }
+
       return cachedUserProStatus;
     }
   } catch (e) {
@@ -151,10 +162,15 @@ export async function fetchUserProStatus(user = auth.currentUser) {
   try {
     const local = localStorage.getItem(`gorit_pro_cache_${user.uid}`);
     if (local) {
-      cachedUserProStatus = JSON.parse(local);
-      return cachedUserProStatus;
+      const parsed = JSON.parse(local);
+      if (parsed && parsed.uid === user.uid) {
+        cachedUserProStatus = parsed;
+        return cachedUserProStatus;
+      }
     }
-  } catch (e) {}
+  } catch {
+    // ignore invalid cache
+  }
 
   return { isPro: false };
 }
@@ -203,26 +219,37 @@ export async function saveGoritToCloud(subjects, updatedAt = null, semesterDates
   if (!user) return { success: false, reason: 'not_authenticated' };
   if (!isUserPro(user)) return { success: false, reason: 'not_pro' };
 
-  try {
-    const now = updatedAt || new Date().toISOString();
-    const goritPayload = {
-      subjects: subjects || [],
-      updatedAt: now,
-      clientVersion: '1.5.0'
+  const now = String(updatedAt || new Date().toISOString()).slice(0, 64);
+  const goritPayload = {
+    subjects: Array.isArray(subjects) ? subjects.slice(0, 200) : [],
+    updatedAt: now,
+    clientVersion: '1.5.0'
+  };
+  if (semesterDates && typeof semesterDates === 'object') {
+    goritPayload.semesterDates = {
+      startDate: typeof semesterDates.startDate === 'string' ? semesterDates.startDate.slice(0, 32) : '',
+      endDate: typeof semesterDates.endDate === 'string' ? semesterDates.endDate.slice(0, 32) : ''
     };
-    if (semesterDates && typeof semesterDates === 'object') {
-      goritPayload.semesterDates = {
-        startDate: typeof semesterDates.startDate === 'string' ? semesterDates.startDate : '',
-        endDate: typeof semesterDates.endDate === 'string' ? semesterDates.endDate : ''
-      };
-    }
-    // Uses merge: true to avoid overwriting Flashcards deckSlots or other user data
-    await setDoc(doc(db, 'users', user.uid), {
-      gorit: goritPayload
-    }, { merge: true });
+  }
 
+  const writeDoc = () => setDoc(doc(db, 'users', user.uid), { gorit: goritPayload }, { merge: true });
+
+  try {
+    // Uses merge: true to avoid overwriting Flashcards deckSlots or other user data
+    await writeDoc();
     return { success: true, timestamp: now };
   } catch (e) {
+    // Self-heal once if custom claim `pro: true` was just minted on the backend
+    if (e?.code === 'permission-denied' && typeof user.getIdToken === 'function') {
+      try {
+        await user.getIdToken(true);
+        await writeDoc();
+        return { success: true, timestamp: now };
+      } catch (retryErr) {
+        console.error('[Gorit Cloud] Save error after token refresh:', retryErr);
+        return { success: false, error: retryErr };
+      }
+    }
     console.error('[Gorit Cloud] Save error:', e);
     return { success: false, error: e };
   }
@@ -236,7 +263,7 @@ export async function loadGoritFromCloud() {
   if (!user) return null;
   if (!isUserPro(user)) return null;
 
-  try {
+  const readDoc = async () => {
     const snap = await getDoc(doc(db, 'users', user.uid));
     if (snap.exists()) {
       const data = snap.data();
@@ -244,7 +271,21 @@ export async function loadGoritFromCloud() {
         return data.gorit;
       }
     }
+    return null;
+  };
+
+  try {
+    return await readDoc();
   } catch (e) {
+    if (e?.code === 'permission-denied' && typeof user.getIdToken === 'function') {
+      try {
+        await user.getIdToken(true);
+        return await readDoc();
+      } catch (retryErr) {
+        console.error('[Gorit Cloud] Load error after token refresh:', retryErr);
+        return null;
+      }
+    }
     console.error('[Gorit Cloud] Load error:', e);
   }
   return null;
@@ -285,23 +326,24 @@ export async function shareSubjectToCloud(subject) {
     const shareSlug = `gorit-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 7)}`;
     
     // Clean contents: preserve titles, exam dates, notes, but provide fresh empty completion and subtasks
-    const cleanContents = (subject.contents || []).map(c => ({
+    const cleanContents = (subject.contents || []).slice(0, 500).map(c => ({
       id: `cnt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      title: c.title || '',
-      examDate: c.examDate || null,
-      notes: c.notes || '',
+      title: String(c.title || '').slice(0, 500),
+      examDate: typeof c.examDate === 'string' ? c.examDate.slice(0, 32) : null,
+      notes: String(c.notes || '').slice(0, 5000),
       completed: false,
       todos: []
     }));
 
-    const safeName = String(subject.name || '').trim() || 'Matéria';
+    const safeName = (String(subject.name || '').trim() || 'Matéria').slice(0, 500);
+    const safeIcon = String(subject.icon || subject.emoji || '📚').slice(0, 100);
 
     const subjectData = {
       name: safeName,
-      code: String(subject.code || ''),
-      color: String(subject.color || '#3b82f7'),
-      icon: String(subject.icon || subject.emoji || '📚'),
-      emoji: String(subject.icon || subject.emoji || '📚'),
+      code: String(subject.code || '').slice(0, 100),
+      color: String(subject.color || '#3b82f7').slice(0, 50),
+      icon: safeIcon,
+      emoji: safeIcon,
       contents: cleanContents
     };
 
@@ -312,7 +354,7 @@ export async function shareSubjectToCloud(subject) {
       subjectData,
       sharedBy: {
         uid: user.uid,
-        name: (user.displayName || '').trim() || 'Usuário PRO'
+        name: ((user.displayName || '').trim() || 'Usuário PRO').slice(0, 200)
       },
       createdAt: Date.now()
     };
@@ -341,9 +383,11 @@ export async function shareSubjectToCloud(subject) {
  * Loads a shared subject from Firestore 'shares' collection
  */
 export async function loadSharedSubjectFromCloud(shareSlug) {
-  if (!shareSlug) return null;
+  if (!shareSlug || typeof shareSlug !== 'string') return null;
+  const trimmed = shareSlug.trim();
+  if (!/^gorit-[a-z0-9-]+$/.test(trimmed) || trimmed.length > 100) return null;
   try {
-    const snap = await getDoc(doc(db, 'shares', shareSlug));
+    const snap = await getDoc(doc(db, 'shares', trimmed));
     if (snap.exists()) {
       const data = snap.data();
       if (data && (data.type === 'gorit_subject' || data.subjectData)) {
