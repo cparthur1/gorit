@@ -53,6 +53,8 @@ const GENERAL_TASKS_ID = 'general-tasks';
 const STORAGE_KEY = 'gorit_data_v1';
 const LEGACY_STORAGE_KEY = 'studyflow_data_v1';
 const LOCAL_UPDATED_AT_KEY = 'gorit_local_updated_at';
+const LAST_CLOUD_SYNC_KEY = 'gorit_last_cloud_sync';
+const CLOUD_DIRTY_KEY = 'gorit_cloud_dirty';
 const CHRONO_HINT_DISMISSED_KEY = 'gorit_chrono_hint_dismissed';
 const SEMESTER_DATES_KEY = 'gorit_semester_dates_v1';
 
@@ -501,7 +503,8 @@ function getSemesterDatesObject() {
 function getPersistedPayload() {
   return {
     subjects: state.subjects,
-    semesterDates: getSemesterDatesObject()
+    semesterDates: getSemesterDatesObject(),
+    updatedAt: state.localUpdatedAt || stampLocalUpdatedAt()
   };
 }
 
@@ -561,14 +564,57 @@ async function openSemesterDatesDialog() {
 // --- Continuous Autosave, Local Persistence & Timestamped Cloud Sync ---
 let isSyncingToServer = false;
 let hasPendingServerSync = false;
+let hasPendingCloudSync = false;
 let autosaveDebounceTimer = null;
+let storageReadyPromise = Promise.resolve();
+let authSyncChain = Promise.resolve();
 
 function isLocalServerHost() {
   return ['localhost', '127.0.0.1', '0.0.0.0'].includes(window.location.hostname);
 }
 
+function isCloudDirty() {
+  try {
+    return localStorage.getItem(CLOUD_DIRTY_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function setCloudDirty(dirty) {
+  try {
+    if (dirty) {
+      localStorage.setItem(CLOUD_DIRTY_KEY, '1');
+    } else {
+      localStorage.removeItem(CLOUD_DIRTY_KEY);
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function setLastCloudSync(timestamp) {
+  state.lastCloudSync = timestamp || null;
+  try {
+    if (timestamp) {
+      localStorage.setItem(LAST_CLOUD_SYNC_KEY, timestamp);
+    } else {
+      localStorage.removeItem(LAST_CLOUD_SYNC_KEY);
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 function stampLocalUpdatedAt(timestamp = null) {
-  const ts = timestamp || new Date().toISOString();
+  let ts = timestamp;
+  if (!ts) {
+    // Guarantee strictly monotonic timestamps even across clock skew or sub-ms edits
+    const prevLocalMs = state.localUpdatedAt ? (Date.parse(state.localUpdatedAt) || 0) : 0;
+    const lastCloudMs = state.lastCloudSync ? (Date.parse(state.lastCloudSync) || 0) : 0;
+    const nextMs = Math.max(Date.now(), prevLocalMs + 1, lastCloudMs + 1);
+    ts = new Date(nextMs).toISOString();
+  }
   state.localUpdatedAt = ts;
   try {
     localStorage.setItem(LOCAL_UPDATED_AT_KEY, ts);
@@ -587,15 +633,24 @@ function updateAutosaveBadge(status) {
 async function syncToServer(skipCloud = false) {
   if (isSyncingToServer) {
     hasPendingServerSync = true;
+    if (!skipCloud) {
+      hasPendingCloudSync = true;
+    }
     return;
   }
   isSyncingToServer = true;
 
   const syncTimestamp = state.localUpdatedAt || stampLocalUpdatedAt();
+  const subjectsSnapshot = state.subjects;
+  const semesterDatesSnapshot = getSemesterDatesObject();
 
   try {
     if (isLocalServerHost()) {
-      const payload = JSON.stringify(getPersistedPayload());
+      const payload = JSON.stringify({
+        subjects: subjectsSnapshot,
+        semesterDates: semesterDatesSnapshot,
+        updatedAt: syncTimestamp
+      });
       const res = await fetch('/api/data', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -606,37 +661,36 @@ async function syncToServer(skipCloud = false) {
         throw new Error(`Server returned status ${res.status}`);
       }
     }
-
-    if (!skipCloud && state.currentUser && state.isPro) {
-      saveGoritToCloud(state.subjects, syncTimestamp, getSemesterDatesObject()).then(cloudRes => {
-        if (cloudRes && cloudRes.success) {
-          state.lastCloudSync = cloudRes.timestamp;
-        }
-      }).catch(err => {
-        console.warn('[Gorit Cloud] Sync warning:', err);
-      });
-    }
   } catch (err) {
     console.warn('Autosave to server fallback to local browser storage:', err.message);
+  }
 
+  try {
     if (!skipCloud && state.currentUser && state.isPro) {
-      saveGoritToCloud(state.subjects, syncTimestamp, getSemesterDatesObject()).then(cloudRes => {
-        if (cloudRes && cloudRes.success) {
-          state.lastCloudSync = cloudRes.timestamp;
+      const cloudRes = await saveGoritToCloud(subjectsSnapshot, syncTimestamp, semesterDatesSnapshot);
+      if (cloudRes && cloudRes.success) {
+        setLastCloudSync(cloudRes.timestamp);
+        if (state.localUpdatedAt === syncTimestamp) {
+          setCloudDirty(false);
         }
-      }).catch(() => {});
+      }
     }
+  } catch (err) {
+    console.warn('[Gorit Cloud] Sync warning:', err);
   } finally {
     isSyncingToServer = false;
     if (hasPendingServerSync) {
+      const shouldSyncCloud = hasPendingCloudSync;
       hasPendingServerSync = false;
-      syncToServer(false);
+      hasPendingCloudSync = false;
+      syncToServer(!shouldSyncCloud);
     }
   }
 }
 
 function saveToStorage(immediate = true) {
   stampLocalUpdatedAt();
+  setCloudDirty(true);
 
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state.subjects));
@@ -689,6 +743,7 @@ async function loadFromStorage() {
   let localData = null;
   try {
     state.localUpdatedAt = localStorage.getItem(LOCAL_UPDATED_AT_KEY) || null;
+    state.lastCloudSync = localStorage.getItem(LAST_CLOUD_SYNC_KEY) || null;
     const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
@@ -717,20 +772,44 @@ async function loadFromStorage() {
       const serverData = await res.json();
       const subjects = Array.isArray(serverData) ? serverData : (serverData.subjects || []);
       const serverDates = !Array.isArray(serverData) ? serverData.semesterDates : null;
-      const appliedDates = applySyncedSemesterDates(serverDates);
+      const serverUpdatedAt = (!Array.isArray(serverData) && typeof serverData.updatedAt === 'string')
+        ? serverData.updatedAt
+        : null;
 
-      if ((subjects && subjects.length > 0) || appliedDates) {
+      const serverTime = serverUpdatedAt ? (Date.parse(serverUpdatedAt) || 0) : 0;
+      const localTime = state.localUpdatedAt ? (Date.parse(state.localUpdatedAt) || 0) : 0;
+      const localHasData = hasMeaningfulUserData(state.subjects, getSemesterDatesObject());
+      const serverHasData = hasMeaningfulUserData(subjects, serverDates);
+
+      if (serverUpdatedAt) {
+        if (serverTime > localTime && ((subjects && subjects.length > 0) || hasMeaningfulSemesterDates(serverDates))) {
+          if (subjects && subjects.length > 0) {
+            state.subjects = subjects;
+            ensureGeneralTasksSubject();
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(state.subjects));
+          }
+          applySyncedSemesterDates(serverDates);
+          stampLocalUpdatedAt(serverUpdatedAt);
+          renderApp();
+        } else if (localTime > serverTime && localHasData) {
+          syncToServer(true);
+        }
+      } else if (!localHasData && serverHasData) {
+        // Legacy data.json without timestamp: only load when local storage has no meaningful data
         if (subjects && subjects.length > 0) {
           state.subjects = subjects;
           ensureGeneralTasksSubject();
           localStorage.setItem(STORAGE_KEY, JSON.stringify(state.subjects));
         }
+        applySyncedSemesterDates(serverDates);
         if (!state.localUpdatedAt && hasMeaningfulUserData(state.subjects, getSemesterDatesObject())) {
           stampLocalUpdatedAt();
         }
         renderApp();
-      } else if (hasMeaningfulUserData(state.subjects, getSemesterDatesObject())) {
-        // Never wipe meaningful browser data if server data.json is empty
+      } else if (localHasData && !serverHasData) {
+        if (!state.localUpdatedAt) {
+          stampLocalUpdatedAt();
+        }
         syncToServer(true);
       }
     }
@@ -3170,13 +3249,17 @@ async function handleManualCloudSync() {
   renderAccountModal();
 
   const ts = stampLocalUpdatedAt();
-  const res = await saveGoritToCloud(state.subjects, ts);
+  const res = await saveGoritToCloud(state.subjects, ts, getSemesterDatesObject());
   state.isSyncingCloud = false;
 
   if (res && res.success) {
-    state.lastCloudSync = res.timestamp;
+    setLastCloudSync(res.timestamp);
+    if (state.localUpdatedAt === ts) {
+      setCloudDirty(false);
+    }
     showToast(t('cloud_sync_success_toast'), 'success');
   } else {
+    setCloudDirty(true);
     showToast(t('cloud_sync_error_toast'), 'danger');
   }
   renderAccountModal();
@@ -3184,11 +3267,22 @@ async function handleManualCloudSync() {
 
 /**
  * Timestamp-protected Cloud Sync Reconciliation:
+ * - Waits for local/server storage initialization so startup never races.
+ * - Serializes concurrent auth callbacks.
  * - New user (cloud empty, local has data): uploads local data immediately so nothing is lost.
- * - Cloud has data, local empty: pulls cloud data cleanly.
- * - Both have data: compares timestamps — newer version ALWAYS wins and overwrites the older one!
+ * - Cloud has data, local empty: pulls cloud data cleanly (unless user intentionally cleared local data).
+ * - Both have data: strictly newer timestamp wins; equal timestamps keep local untouched.
  */
-async function onUserAuthenticated(user) {
+function onUserAuthenticated(user) {
+  authSyncChain = authSyncChain.then(() => runUserAuthenticated(user)).catch(err => {
+    console.warn('[Gorit Cloud] Auth sync warning:', err);
+  });
+  return authSyncChain;
+}
+
+async function runUserAuthenticated(user) {
+  await storageReadyPromise;
+
   state.currentUser = user;
   renderAccountHeaderBtn();
 
@@ -3223,39 +3317,69 @@ async function onUserAuthenticated(user) {
       const uploadTs = state.localUpdatedAt || stampLocalUpdatedAt();
       const res = await saveGoritToCloud(state.subjects, uploadTs, getSemesterDatesObject());
       if (res && res.success) {
-        state.lastCloudSync = res.timestamp;
+        setLastCloudSync(res.timestamp);
+        if (state.localUpdatedAt === uploadTs) {
+          setCloudDirty(false);
+        }
       }
     } else if (cloudHasData && !localHasData) {
-      // Fresh device: pull cloud data locally
-      state.subjects = cloudGorit.subjects;
-      applySyncedSemesterDates(cloudGorit.semesterDates);
-      ensureGeneralTasksSubject();
-      const syncedTs = cloudGorit.updatedAt || new Date().toISOString();
-      stampLocalUpdatedAt(syncedTs);
-      state.lastCloudSync = syncedTs;
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.subjects));
-      renderApp();
-      syncToServer(true);
-    } else if (cloudHasData && localHasData) {
-      // Both exist: newer timestamp ALWAYS overwrites the older one!
-      if (localTime > cloudTime) {
+      if (isCloudDirty() && localTime > cloudTime) {
         const res = await saveGoritToCloud(state.subjects, state.localUpdatedAt, getSemesterDatesObject());
         if (res && res.success) {
-          state.lastCloudSync = res.timestamp;
+          setLastCloudSync(res.timestamp);
+          setCloudDirty(false);
         }
       } else {
+        // Fresh device: pull cloud data locally
         state.subjects = cloudGorit.subjects;
         applySyncedSemesterDates(cloudGorit.semesterDates);
         ensureGeneralTasksSubject();
         const syncedTs = cloudGorit.updatedAt || new Date().toISOString();
         stampLocalUpdatedAt(syncedTs);
-        state.lastCloudSync = syncedTs;
+        setLastCloudSync(syncedTs);
+        setCloudDirty(false);
         localStorage.setItem(STORAGE_KEY, JSON.stringify(state.subjects));
         renderApp();
         syncToServer(true);
       }
+    } else if (cloudHasData && localHasData) {
+      // Both exist: strictly newer timestamp wins!
+      if (localTime > cloudTime) {
+        const uploadTs = state.localUpdatedAt || stampLocalUpdatedAt();
+        const res = await saveGoritToCloud(state.subjects, uploadTs, getSemesterDatesObject());
+        if (res && res.success) {
+          setLastCloudSync(res.timestamp);
+          if (state.localUpdatedAt === uploadTs) {
+            setCloudDirty(false);
+          }
+        }
+      } else if (cloudTime > localTime) {
+        state.subjects = cloudGorit.subjects;
+        applySyncedSemesterDates(cloudGorit.semesterDates);
+        ensureGeneralTasksSubject();
+        const syncedTs = cloudGorit.updatedAt || new Date().toISOString();
+        stampLocalUpdatedAt(syncedTs);
+        setLastCloudSync(syncedTs);
+        setCloudDirty(false);
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state.subjects));
+        renderApp();
+        syncToServer(true);
+      } else {
+        // Equal timestamps: already in sync; if local has pending dirty flag, push it
+        if (isCloudDirty()) {
+          const uploadTs = state.localUpdatedAt || stampLocalUpdatedAt();
+          const res = await saveGoritToCloud(state.subjects, uploadTs, getSemesterDatesObject());
+          if (res && res.success) {
+            setLastCloudSync(res.timestamp);
+            setCloudDirty(false);
+          }
+        } else if (cloudGorit?.updatedAt) {
+          setLastCloudSync(cloudGorit.updatedAt);
+        }
+      }
     } else if (cloudGorit?.updatedAt) {
-      state.lastCloudSync = cloudGorit.updatedAt;
+      setLastCloudSync(cloudGorit.updatedAt);
+      setCloudDirty(false);
     }
   } finally {
     state.isSyncingCloud = false;
@@ -3271,7 +3395,9 @@ async function onUserAuthenticated(user) {
   }
   state.cloudUnsubscribe = listenGoritCloud((cloudData) => {
     if (!cloudData || !Array.isArray(cloudData.subjects)) return;
-    if (isSyncingToServer || state.isSyncingCloud) return;
+    if (isSyncingToServer || state.isSyncingCloud || autosaveDebounceTimer || hasPendingServerSync || hasPendingCloudSync) {
+      return;
+    }
 
     const remoteTime = cloudData.updatedAt ? (Date.parse(cloudData.updatedAt) || 0) : 0;
     const currentLocalTime = state.localUpdatedAt ? (Date.parse(state.localUpdatedAt) || 0) : 0;
@@ -3281,7 +3407,8 @@ async function onUserAuthenticated(user) {
       applySyncedSemesterDates(cloudData.semesterDates);
       ensureGeneralTasksSubject();
       stampLocalUpdatedAt(cloudData.updatedAt);
-      state.lastCloudSync = cloudData.updatedAt;
+      setLastCloudSync(cloudData.updatedAt);
+      setCloudDirty(false);
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state.subjects));
       renderApp();
       syncToServer(true);
@@ -3594,6 +3721,12 @@ if ('serviceWorker' in navigator) {
   });
 }
 
+window.addEventListener('online', () => {
+  if (state.currentUser && state.isPro && isCloudDirty()) {
+    syncToServer(false);
+  }
+});
+
 // --- Initialization ---
 document.addEventListener('DOMContentLoaded', () => {
   loadSemesterDates();
@@ -3601,7 +3734,7 @@ document.addEventListener('DOMContentLoaded', () => {
   renderColorSwatches();
   renderIconPalette();
   updateSubjectLivePreview();
-  loadFromStorage();
+  storageReadyPromise = loadFromStorage();
   checkForSharedSubjectUrl();
   initAuthSync();
 });

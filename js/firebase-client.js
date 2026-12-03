@@ -258,6 +258,8 @@ export function listenGoritCloud(callback) {
   if (!user || !isUserPro(user)) return () => {};
 
   return onSnapshot(doc(db, 'users', user.uid), (snap) => {
+    // Ignore local unconfirmed writes so our own pending edits never echo back as remote updates
+    if (snap.metadata && snap.metadata.hasPendingWrites) return;
     if (snap.exists()) {
       const data = snap.data();
       if (data && data.gorit && Array.isArray(data.gorit.subjects)) {
