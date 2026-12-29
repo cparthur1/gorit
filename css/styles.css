@@ -932,7 +932,7 @@ body {
   box-shadow: 0 4px 18px rgba(59, 130, 247, 0.08);
 }
 
-/* Subject Emoji Icon */
+/* Subject Emoji Icon (Noto Emoji 3D PNG + native fallback) */
 .subject-emoji-icon {
   font-size: 1.55rem;
   line-height: 1;
@@ -942,8 +942,22 @@ body {
   user-select: none;
 }
 
+.noto-3d-emoji {
+  width: 1.85rem;
+  height: 1.85rem;
+  object-fit: contain;
+  display: block;
+  user-select: none;
+  pointer-events: none;
+}
+
 .icon-opt-btn .subject-emoji-icon {
   font-size: 1.4rem;
+}
+
+.icon-opt-btn .noto-3d-emoji {
+  width: 1.5rem;
+  height: 1.5rem;
 }
 
 .subject-meta-chips {
@@ -3507,6 +3521,11 @@ dialog.m3-app-dialog[open]:where(:not([data-closing]))::backdrop {
 
   .subject-emoji-icon {
     font-size: 1.35rem;
+  }
+
+  .subject-icon-box .noto-3d-emoji {
+    width: 1.65rem;
+    height: 1.65rem;
   }
 
   .subject-name {

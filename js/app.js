@@ -17,6 +17,7 @@ import {
   sanitizeImageUrl,
   sanitizeColor,
   sanitizeIcon,
+  renderEmojiHtml,
   sanitizeDateStr,
   isGeneralSubject,
   hasMeaningfulSemesterDates,
@@ -102,7 +103,21 @@ function renderSubjectIcon(subject) {
   if (/^[a-z0-9_]+$/.test(icon)) {
     return `<span class="material-symbols-rounded">${escapeHtml(icon)}</span>`;
   }
-  return `<span class="subject-emoji-icon">${escapeHtml(icon)}</span>`;
+  return renderEmojiHtml(icon);
+}
+
+// Gracefully fall back to native Unicode emoji if a custom emoji is not in Noto 3D PNGs
+if (typeof document !== 'undefined') {
+  document.addEventListener('error', (event) => {
+    const target = event.target;
+    if (target instanceof HTMLImageElement && target.classList.contains('noto-3d-emoji')) {
+      const span = document.createElement('span');
+      span.className = 'subject-emoji-icon';
+      if (target.id) span.id = target.id;
+      span.textContent = target.dataset.emojiFallback || target.alt || '';
+      target.replaceWith(span);
+    }
+  }, true);
 }
 
 function ensureGeneralTasksSubject() {
@@ -1547,7 +1562,7 @@ function updateSemesterListItemInPlace(subject) {
 // --- Live Subject Card Preview & Auto-Save Edit Mode (Tab 2) ---
 function updateSubjectLivePreview() {
   const previewCard = document.getElementById('subject-live-preview');
-  const previewEmoji = document.getElementById('preview-emoji-icon');
+  const previewIconBox = document.getElementById('preview-icon-box');
   const previewName = document.getElementById('preview-subject-name');
   const previewCode = document.getElementById('preview-subject-code');
   const nameInput = document.getElementById('subject-name-input');
@@ -1558,14 +1573,12 @@ function updateSubjectLivePreview() {
   const color = sanitizeColor(state.selectedColor);
   previewCard.style.setProperty('--subject-color', color);
 
-  if (previewEmoji) {
+  if (previewIconBox) {
     const icon = state.selectedIcon || '📚';
     if (/^[a-z0-9_]+$/.test(icon)) {
-      previewEmoji.className = 'material-symbols-rounded';
-      previewEmoji.textContent = icon;
+      previewIconBox.innerHTML = `<span class="material-symbols-rounded" id="preview-emoji-icon">${escapeHtml(icon)}</span>`;
     } else {
-      previewEmoji.className = 'subject-emoji-icon';
-      previewEmoji.textContent = icon;
+      previewIconBox.innerHTML = renderEmojiHtml(icon, { id: 'preview-emoji-icon' });
     }
   }
 
@@ -1639,7 +1652,7 @@ function renderIconPalette() {
       onclick="selectIcon('${emoji}')"
       title="${escapeHtml(emoji)}"
       aria-label="${escapeHtml(emoji)}">
-      <span class="subject-emoji-icon">${emoji}</span>
+      ${renderEmojiHtml(emoji)}
     </button>
   `).join('');
 }

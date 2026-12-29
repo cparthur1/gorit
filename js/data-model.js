@@ -29,6 +29,40 @@ export const PRESET_EMOJIS = [
   '⚡', '🎯', '💡', '🏅', '📌', '🎓', '🦴', '🏥'
 ];
 
+export const NOTO_EMOJI_3D_BASE_URL = 'https://cdn.jsdelivr.net/gh/googlefonts/noto-emoji@main/3D/png/128';
+
+/**
+ * Maps a Unicode emoji string to its Google Noto Emoji 3D PNG URL.
+ * Strips variation selector U+FE0F to match noto-emoji filename convention.
+ * Returns null for empty strings or Material Symbol ligature names.
+ */
+export function getNotoEmoji3DUrl(emoji) {
+  if (!emoji || typeof emoji !== 'string') return null;
+  const trimmed = emoji.trim();
+  if (!trimmed || /^[a-z0-9_]+$/i.test(trimmed)) return null;
+  const codepoints = Array.from(trimmed)
+    .map(ch => ch.codePointAt(0))
+    .filter(cp => cp !== undefined && cp !== 0xfe0f && cp !== 0xfe0e)
+    .map(cp => cp.toString(16).toLowerCase().padStart(4, '0'));
+  if (codepoints.length === 0) return null;
+  return `${NOTO_EMOJI_3D_BASE_URL}/emoji_u${codepoints.join('_')}.png`;
+}
+
+/**
+ * Renders a Unicode emoji as a Noto Emoji 3D <img> with a data-emoji-fallback
+ * attribute so missing custom codepoints gracefully revert to native glyph text.
+ */
+export function renderEmojiHtml(emoji, options = {}) {
+  const safeEmoji = escapeHtml(emoji || '');
+  const idAttr = options.id ? ` id="${escapeHtml(options.id)}"` : '';
+  const extraClass = options.className ? ` ${escapeHtml(options.className)}` : '';
+  const url = getNotoEmoji3DUrl(emoji);
+  if (!url) {
+    return `<span${idAttr} class="subject-emoji-icon${extraClass}">${safeEmoji}</span>`;
+  }
+  return `<img${idAttr} class="noto-3d-emoji${extraClass}" src="${escapeHtml(url)}" alt="${safeEmoji}" data-emoji-fallback="${safeEmoji}" loading="lazy" decoding="async" draggable="false" />`;
+}
+
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
