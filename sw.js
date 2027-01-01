@@ -4,7 +4,7 @@
  * Gorit - Offline PWA Service Worker
  */
 
-const CACHE_NAME = 'gorit-v1.5.7';
+const CACHE_NAME = 'gorit-v1.5.8';
 
 const BASE_PATH = self.registration && self.registration.scope 
   ? new URL(self.registration.scope).pathname.replace(/\/$/, '') 
@@ -14,9 +14,11 @@ const RAW_ASSETS = [
   '/',
   '/index.html',
   '/css/styles.css',
+  '/css/distortion-waves.css',
   '/js/app.js',
   '/js/data-model.js',
   '/js/dialogs.js',
+  '/js/payment-confirmation.js',
   '/js/i18n.js',
   '/js/firebase-client.js',
   '/manifest.webmanifest',

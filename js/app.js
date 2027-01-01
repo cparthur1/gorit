@@ -8,6 +8,13 @@
 import { t, getLanguage, setLanguage, applyDOMTranslations } from './i18n.js';
 import { appAlert, appConfirm, appSemesterDatesDialog } from './dialogs.js';
 import {
+  openPaymentConfirmation,
+  updatePaymentConfirmation,
+  formatConfirmationTime,
+  waitAtLeast,
+  isPaymentConfirmationOpen
+} from './payment-confirmation.js';
+import {
   GENERAL_TASKS_ID,
   PRESET_COLORS,
   PRESET_EMOJIS,
@@ -2856,13 +2863,13 @@ function renderAccountModal() {
           <span class="material-symbols-rounded icon-sm" style="color:#444746;">open_in_new</span>
         </a>
       ` : `
-        <a href="https://flashcards.camblu.org/" target="_blank" rel="noopener noreferrer" class="google-profile-row google-profile-row-link" style="color:#0b57d0;font-weight:600;">
+        <button type="button" class="google-profile-row google-profile-row-link" style="color:#0b57d0;font-weight:600;inline-size:100%;text-align:start;" onclick="openProUpgradeConfirmation()">
           <span class="google-profile-row-leading">
             <span class="material-symbols-rounded icon-sm" style="color:#0b57d0;">auto_awesome</span>
             <span>${t('account_upgrade_btn')}</span>
           </span>
-          <span class="material-symbols-rounded icon-sm" style="color:#0b57d0;">open_in_new</span>
-        </a>
+          <span class="material-symbols-rounded icon-sm" style="color:#0b57d0;">chevron_right</span>
+        </button>
       `}
     </div>
 
@@ -3363,6 +3370,237 @@ function confirmImportSharedSubject() {
   showToast(t('import_share_success', { name: newSubject.name }), 'success');
 }
 
+// --- Distortion Waves PRO Confirmation Flow (ephemeral in-memory state) ---
+let proUpgradePollInterval = null;
+let awaitingProUpgradeConfirmation = false;
+let checkingProUpgrade = false;
+let proUpgradeWaitStart = 0;
+let pendingProReturnCheck = false;
+
+function stopProUpgradePolling() {
+  if (proUpgradePollInterval) {
+    clearInterval(proUpgradePollInterval);
+    proUpgradePollInterval = null;
+  }
+}
+
+function buildGoritConfirmedProps(proStatus) {
+  const isCambluPro = Boolean(proStatus?.provider === 'camblu_clube' || proStatus?.proSource === 'camblu_clube');
+  const cambluTierSlug = String(proStatus?.tier || proStatus?.cambluClube?.tier || 'raro').toLowerCase();
+  const planLabel = isCambluPro
+    ? t('account_camblu_badge', { tier: getGoritCambluTierLabel(cambluTierSlug) })
+    : t('account_pro_badge');
+  const locale = getLanguage() === 'en-US' ? 'en-US' : 'pt-BR';
+  const validUntil = proStatus?.validUntil || proStatus?.cambluClube?.validUntil || null;
+  const confirmedRow = validUntil
+    ? { label: t('dw_row_valid_until'), value: new Date(validUntil).toLocaleDateString(locale) }
+    : { label: t('dw_row_time'), value: formatConfirmationTime() };
+
+  return {
+    phase: 'confirmed',
+    avatarIcon: 'workspace_premium',
+    subject: 'Gorit PRO',
+    amountText: planLabel,
+    rows: [
+      { label: t('dw_row_includes'), value: t('dw_includes_value') },
+      { label: t('dw_row_status'), value: t('dw_status_confirmed') }
+    ],
+    confirmedRow,
+    allowCloseWhileWaiting: false,
+    secondaryWaitingLabel: '',
+    onSecondaryWaiting: null,
+    doneLabel: t('dw_done'),
+    onDone: () => {
+      renderAccountHeaderBtn();
+      const accModal = document.getElementById('account-modal');
+      if (accModal && accModal.classList.contains('is-open')) {
+        renderAccountModal();
+      }
+    }
+  };
+}
+
+async function checkProUpgradeStatusOnce({ manual = false } = {}) {
+  if (checkingProUpgrade) return;
+  const user = state.currentUser || auth.currentUser;
+  if (!user) {
+    if (manual) {
+      stopProUpgradePolling();
+      awaitingProUpgradeConfirmation = false;
+      updatePaymentConfirmation({
+        phase: 'error',
+        allowCloseWhileWaiting: false,
+        errorMessage: t('dw_verify_login_needed'),
+        retryLabel: t('dw_sign_in_btn'),
+        onConfirm: async () => {
+          await handleGoogleSignIn();
+          if (state.currentUser) {
+            await verifyProReturnConfirmation(state.currentUser);
+          }
+        }
+      });
+    }
+    return;
+  }
+
+  checkingProUpgrade = true;
+  try {
+    const proStatus = await fetchUserProStatus(user);
+    if (isUserPro(user)) {
+      stopProUpgradePolling();
+      awaitingProUpgradeConfirmation = false;
+      await waitAtLeast(proUpgradeWaitStart || Date.now(), 1200);
+      state.isPro = true;
+      renderAccountHeaderBtn();
+      onUserAuthenticated(user);
+      updatePaymentConfirmation(buildGoritConfirmedProps(proStatus));
+      return;
+    }
+
+    if (manual) {
+      await waitAtLeast(proUpgradeWaitStart || Date.now(), 950);
+      updatePaymentConfirmation({
+        phase: 'error',
+        allowCloseWhileWaiting: false,
+        errorMessage: t('dw_verify_not_ready'),
+        retryLabel: t('dw_retry'),
+        onConfirm: () => {
+          verifyProReturnConfirmation(state.currentUser || user);
+        }
+      });
+    }
+  } catch (err) {
+    console.warn('[Gorit PRO] Verification warning:', err);
+    if (manual) {
+      updatePaymentConfirmation({
+        phase: 'error',
+        allowCloseWhileWaiting: false,
+        errorMessage: err?.message || t('dw_verify_not_ready'),
+        retryLabel: t('dw_retry'),
+        onConfirm: () => {
+          verifyProReturnConfirmation(state.currentUser || user);
+        }
+      });
+    }
+  } finally {
+    checkingProUpgrade = false;
+  }
+}
+
+function startProUpgradePolling() {
+  stopProUpgradePolling();
+  proUpgradePollInterval = setInterval(() => {
+    if (!awaitingProUpgradeConfirmation || !isPaymentConfirmationOpen()) {
+      stopProUpgradePolling();
+      return;
+    }
+    checkProUpgradeStatusOnce({ manual: false });
+  }, 4000);
+}
+
+function openProUpgradeConfirmation() {
+  closeAccountModal();
+  const beginExternalCheckout = () => {
+    proUpgradeWaitStart = Date.now();
+    awaitingProUpgradeConfirmation = true;
+    updatePaymentConfirmation({
+      phase: 'waiting',
+      allowCloseWhileWaiting: true,
+      preLabel: t('dw_waiting_pre_label'),
+      subject: 'Gorit PRO',
+      amountText: t('dw_amount_from'),
+      rows: [
+        { label: t('dw_row_includes'), value: t('dw_includes_value') },
+        { label: t('dw_row_status'), value: t('dw_status_pending') }
+      ],
+      statusLabel: t('dw_waiting_external'),
+      secondaryWaitingLabel: t('dw_check_now'),
+      onSecondaryWaiting: () => {
+        checkProUpgradeStatusOnce({ manual: true });
+      },
+      onClose: () => {
+        stopProUpgradePolling();
+        awaitingProUpgradeConfirmation = false;
+      }
+    });
+    window.open('https://flashcards.camblu.org/', '_blank', 'noopener,noreferrer');
+    startProUpgradePolling();
+  };
+
+  openPaymentConfirmation({
+    phase: 'confirm',
+    avatarIcon: 'workspace_premium',
+    preLabel: t('dw_confirm_pre_label'),
+    subject: 'Gorit PRO',
+    amountText: t('dw_amount_from'),
+    rows: [
+      { label: t('dw_row_includes'), value: t('dw_includes_value') },
+      { label: t('dw_row_status'), value: t('dw_status_ready') }
+    ],
+    confirmLabel: t('dw_continue_subscribe'),
+    onConfirm: beginExternalCheckout,
+    onClose: () => {
+      stopProUpgradePolling();
+      awaitingProUpgradeConfirmation = false;
+    }
+  });
+}
+
+async function verifyProReturnConfirmation(user) {
+  proUpgradeWaitStart = Date.now();
+  awaitingProUpgradeConfirmation = true;
+  openPaymentConfirmation({
+    phase: 'waiting',
+    avatarIcon: 'workspace_premium',
+    preLabel: t('dw_waiting_pre_label'),
+    subject: 'Gorit PRO',
+    amountText: t('dw_amount_from'),
+    rows: [
+      { label: t('dw_row_includes'), value: t('dw_includes_value') },
+      { label: t('dw_row_status'), value: t('dw_status_pending') }
+    ],
+    statusLabel: t('dw_verifying_pro'),
+    onClose: () => {
+      stopProUpgradePolling();
+      awaitingProUpgradeConfirmation = false;
+    }
+  });
+
+  if (!user) {
+    await waitAtLeast(proUpgradeWaitStart, 950);
+    awaitingProUpgradeConfirmation = false;
+    updatePaymentConfirmation({
+      phase: 'error',
+      errorMessage: t('dw_verify_login_needed'),
+      retryLabel: t('dw_sign_in_btn'),
+      onConfirm: async () => {
+        await handleGoogleSignIn();
+        if (state.currentUser) {
+          await verifyProReturnConfirmation(state.currentUser);
+        }
+      }
+    });
+    return;
+  }
+
+  await checkProUpgradeStatusOnce({ manual: true });
+}
+
+function captureProConfirmationUrlFlag() {
+  const params = new URLSearchParams(window.location.search);
+  const paymentParam = params.get('payment');
+  const checkoutParam = params.get('checkout');
+  const proParam = params.get('pro');
+  if (paymentParam === 'success' || checkoutParam === 'success' || proParam === 'confirmed') {
+    pendingProReturnCheck = true;
+    const cleanUrl = new URL(window.location.href);
+    cleanUrl.searchParams.delete('payment');
+    cleanUrl.searchParams.delete('checkout');
+    cleanUrl.searchParams.delete('pro');
+    window.history.replaceState({}, document.title, cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+  }
+}
+
 function initAuthSync() {
   onAuthChange(async (user) => {
     if (user) {
@@ -3375,6 +3613,11 @@ function initAuthSync() {
       state.currentUser = null;
       state.isPro = false;
       renderAccountHeaderBtn();
+    }
+
+    if (pendingProReturnCheck) {
+      pendingProReturnCheck = false;
+      verifyProReturnConfirmation(user);
     }
   });
 }
@@ -3423,6 +3666,7 @@ window.clearTodoDueDate = clearTodoDueDate;
 window.toggleInlineDailyReminderBtn = toggleInlineDailyReminderBtn;
 window.toggleLanguage = toggleLanguage;
 window.openAccountModal = openAccountModal;
+window.openProUpgradeConfirmation = openProUpgradeConfirmation;
 window.closeAccountModal = closeAccountModal;
 window.handleGoogleSignIn = handleGoogleSignIn;
 window.handleGoogleSignOut = handleGoogleSignOut;
@@ -3464,6 +3708,8 @@ document.addEventListener('visibilitychange', () => {
     clearTimeout(autosaveDebounceTimer);
     autosaveDebounceTimer = null;
     syncToServer(false);
+  } else if (document.visibilityState === 'visible' && awaitingProUpgradeConfirmation && isPaymentConfirmationOpen()) {
+    checkProUpgradeStatusOnce({ manual: false });
   }
 });
 
@@ -3481,6 +3727,7 @@ document.addEventListener('DOMContentLoaded', () => {
   renderIconPalette();
   updateSubjectLivePreview();
   storageReadyPromise = loadFromStorage();
+  captureProConfirmationUrlFlag();
   checkForSharedSubjectUrl();
   initAuthSync();
 });
